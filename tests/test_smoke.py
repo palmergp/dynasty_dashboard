@@ -41,7 +41,7 @@ API = ["overview", "players", "picks", "suggestions", "drafts", "rankings", "wai
        "backtest", "season", "draft-prep", "trade-review", "records", "trades", "feed", "status", "team/1",
        "deadline", "buylow", "future", "pick-timing", "league-prices", "phone",
        "target", "calculators", "checks", "recap", "roster-room", "rookie-hits", "seasonal", "calendar", "health", "lineup", "secondhalf",
-       "track-record", "draftday", "draftday?replay=1", "offseason", "matchup", "scout?b=1", "rookie-classes", "wrapped", "plan/propose?goal=2"]
+       "track-record", "draftday", "draftday?replay=1", "offseason", "matchup", "scout?b=1", "rookie-classes", "wrapped", "plan/propose?goal=2", "offers", "offers/assets", "leagues", "leagues/lookup?league_id=1327705946058686464"]
 
 
 def _browser() -> str | None:
@@ -98,6 +98,26 @@ def test_player_stats(server):
     with urllib.request.urlopen(f"{server}/api/player/{pid}/stats", timeout=600) as r:
         out = json.loads(r.read())
     assert out["season"] and (out["games"] is None or len(out["games"]) == out["weeks"])
+
+
+def test_trade_tree(server):
+    with urllib.request.urlopen(f"{server}/api/trade-review", timeout=600) as r:
+        trades = json.loads(r.read())["trades"]
+    if not trades:
+        pytest.skip("no trades in this league")
+    with urllib.request.urlopen(f"{server}/api/trade-tree/{trades[-1]['id']}", timeout=600) as r:
+        out = json.loads(r.read())
+    assert len(out["sides"]) >= 2 and all("tree" in s and "summary" in s for s in out["sides"])
+
+
+def test_player_history(server):
+    with urllib.request.urlopen(f"{server}/api/players", timeout=600) as r:
+        p = next(x for x in json.loads(r.read()) if x.get("roster_id"))
+    with urllib.request.urlopen(f"{server}/api/player/{p['id']}/history", timeout=600) as r:
+        out = json.loads(r.read())
+    # A rostered player has a current team; every move is dated and in order.
+    assert out["now"] and all(m["date"] for m in out["moves"])
+    assert [m["date"] for m in out["moves"]] == sorted(m["date"] for m in out["moves"])
 
 
 @pytest.mark.parametrize("path", ["evaluate", "trade-impact", "pitch", "counter"])

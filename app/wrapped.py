@@ -11,7 +11,7 @@ Everything is scoped to one season of the league's history (linked leagues inclu
   would have won.
 - Pickups and trades: the waiver and trade reports, filtered to the season. A pickup's
   points are what he scored in that manager's starting lineup that season. Trade grades are
-  by today's values (retro.py), so a fleece can still change.
+  by total return (retro.py: production plus value still held), so a fleece can still change.
 - Draft: that season's startup or rookie draft, valued on draft day and today.
 - Max points for: Sleeper's "max PF" (best possible lineup every regular-season week), which
   this league uses for draft order; our own best-lineup total when Sleeper has none.
@@ -186,11 +186,11 @@ def analyze(lg, season: int) -> dict | None:
         t.update(moves=adds.get(uid, 0), faab=faab.get(uid, 0))
 
     # ---- trades (graded by today's values)
-    tr = [t for t in retro.analyze(lg)["trades"] if str(t["season"]) == str(season)]
+    tr = [t for t in retro.analyze(lg)["trades"] if str(t["season"]) == str(season) and not t["undone"]]
     trade_rows = []
     for t in tr:
-        lead = t["now"]["leader"]
-        trade_rows.append({"id": t["id"], "date": t["date"], "week": t["week"], "winner": lead, "gap": t["now"]["gap"], "pct": t["now"]["pct"],
+        lead = t["total"]["leader"]
+        trade_rows.append({"id": t["id"], "date": t["date"], "week": t["week"], "winner": lead, "gap": t["total"]["gap"], "pct": t["total"]["pct"],
                            "sides": [{"manager": s["manager"], "user_id": s.get("user_id"), "received": s["received"], "faab": s["faab"],
                                       "points": s["points"], "result": s.get("result")}
                                      for s in sorted(t["sides"], key=lambda s: s["manager"] != lead)]})

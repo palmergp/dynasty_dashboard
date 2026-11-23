@@ -47,9 +47,14 @@ def _snapshot(sha: str, superflex: bool) -> list[dict]:
     col = "value_2qb" if superflex else "value_1qb"
 
     def fetch():
-        txt = _http.get(f"https://raw.githubusercontent.com/{REPO}/{sha}/{PATH}").text
-        return [{"fp_id": r["fp_id"], "name": r["player"], "pos": r["pos"], "value": float(r[col])}
-                for r in csv.DictReader(io.StringIO(txt)) if r.get(col) not in (None, "", "NA")]
+        txt = _http.get(f"https://raw.githubusercontent.com/{REPO}/{sha}/{PATH}").text.lstrip("﻿")
+        rows = list(csv.DictReader(io.StringIO(txt)))
+        if not rows or col not in rows[0] or "player" not in rows[0]:
+            # DP's earliest files (before May 2020) had rankings but no values: nothing to use.
+            return []
+        # fp_id arrived in June 2020; before that, players are matched by name.
+        return [{"fp_id": r.get("fp_id"), "name": r["player"], "pos": r["pos"], "value": float(r[col])}
+                for r in rows if r.get(col) not in (None, "", "NA")]
     return cached(f"dp:snap:{sha}:{col}", None, fetch)
 
 
@@ -64,6 +69,8 @@ def value_history(lg, since: dt.date, raw: bool = False) -> dict:
     commits = _commits(since.isoformat())
     with ThreadPoolExecutor(max_workers=8) as pool:
         snaps = list(pool.map(lambda c: _snapshot(c["sha"], lg.superflex), commits))
+    kept = [(c, s) for c, s in zip(commits, snaps) if s]  # skip DP's early value-less files
+    commits, snaps = [c for c, _ in kept], [s for _, s in kept]
 
     fp_to_sleeper = {r["fantasypros_id"]: r["sleeper_id"] for r in _dp_ids()
                      if r.get("fantasypros_id") not in (None, "", "NA")}

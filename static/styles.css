@@ -475,3 +475,41 @@ a.btn { display: inline-block; text-decoration: none; }
   .wr-shine { animation: none; }
   .wr-fx { display: none; }
 }
+
+/* Offer log: searching any player or pick for a past offer */
+.po-results { margin-top: 4px; max-height: 300px; overflow-y: auto; }
+.po-hit { background: none; border: 1px solid var(--border); border-radius: 6px; color: inherit; cursor: pointer; padding: 6px 8px; margin: 3px 0; font: inherit; }
+.po-hit:hover, .po-hit:focus-visible { background: var(--hover, rgba(127,127,127,.12)); }
+.po-chosen { margin-top: 8px; }
+
+/* Record book: the fleece card's metric picker sits on its title line */
+.record .k:has(> .rec-metric) { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.record .k .rec-metric { font-size: 12px; padding: 2px 6px; }
+
+/* Player page: his moves through the league, as a timeline */
+.journey { list-style: none; margin: 8px 0 0; padding: 0 0 0 14px; border-left: 2px solid var(--border); }
+.journey li { position: relative; padding: 6px 8px 10px 10px; }
+.journey li::before { content: ""; position: absolute; left: -21px; top: 12px; width: 10px; height: 10px; border-radius: 50%; background: var(--bg); border: 2px solid var(--muted); }
+.journey li.mine { background: rgba(99,140,255,.10); border-radius: 6px; }
+.journey li.journey-now::before { background: var(--series-1); border-color: var(--series-1); }
+.journey .badge { margin-right: 4px; }
+
+/* Trade tree: a card per asset; each later trade hangs off the card of the asset that went in it */
+.tt-scroll { overflow-x: auto; padding: 4px 2px 10px; }
+.tt-group { display: flex; flex-direction: column; gap: 6px; padding-left: 8px; border-left: 3px solid var(--border); }
+.tt-glabel { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: -2px; }
+.tt-row { display: flex; align-items: flex-start; }
+.tt-cell { flex: 0 0 auto; width: 240px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; background: var(--bg); }
+.tt-cell.out { border-color: var(--accent); }
+.tt-name { font-size: 13px; }
+.tt-became { font-size: 12px; margin-top: 2px; }
+.tt-meta { font-size: 11.5px; margin-top: 2px; }
+.tt-fate.traded { color: var(--accent); font-weight: 600; }
+.tt-fate.joined { color: var(--muted); font-style: italic; }
+.tt-fate.held { color: var(--good); font-weight: 600; }
+.tt-fate.gone { color: var(--bad); }
+.tt-branch { display: flex; align-items: flex-start; position: relative; padding-left: 22px; }
+.tt-branch::before { content: ""; position: absolute; left: 0; top: 20px; width: 22px; border-top: 2px solid var(--accent); }
+.tt-deal { flex: 0 0 auto; width: 160px; margin: 4px 12px 0 0; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--accent);
+  background: rgba(110,168,254,.08); position: relative; }
+.tt-deal::after { content: ""; position: absolute; right: -13px; top: 15px; width: 12px; border-top: 2px solid var(--accent); }

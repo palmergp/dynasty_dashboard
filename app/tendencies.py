@@ -1,4 +1,6 @@
-"""Manager trade tendencies, mined from every completed trade in the league's history.
+"""Manager trade tendencies, mined from every completed trade in the league's history,
+plus the offers you log by hand (offers.py): offers they sent count as half a trade, and
+offers of yours they turned down set a floor under their value edge.
 
 Trades are credited to the user who managed the roster when the trade happened, so a
 new owner doesn't inherit the previous owner's habits.
@@ -140,7 +142,13 @@ def build(lg) -> dict:
         for s in t["sides"]:
             if s["user_id"]:
                 partners = [o["user_id"] for o in t["sides"] if o is not s]
-                by_user[s["user_id"]].append((t, s, partners))
+                by_user[s["user_id"]].append((t, s, partners, 1.0))
+    try:
+        from . import offers
+        logged = offers.profile_inputs(lg)
+    except Exception as e:  # value history unavailable: profiles from trades only
+        print(f"offer log skipped: {e}")
+        logged = {}
 
     names = _manager_names(lg)
     my_uid = lg.me["owner_id"] if lg.me else None
@@ -148,25 +156,36 @@ def build(lg) -> dict:
     for team in lg.teams.values():
         uid = team["owner_id"]
         rows = by_user.get(uid, [])
-        profiles[uid] = _profile(rows, uid, names, my_uid, first.get(uid, lg.season), league_first, lg.season)
+        extra = logged.get(uid) or {}
+        profiles[uid] = _profile(rows + extra.get("rows", []), uid, names, my_uid, first.get(uid, lg.season), league_first, lg.season,
+                                 floors=extra.get("floors", []))
     return profiles
 
 
-def _profile(rows, uid, names, my_uid, first_season, league_first, season) -> dict:
-    n = len(rows)
-    conf = n / (n + 3)
+def _profile(rows, uid, names, my_uid, first_season, league_first, season, floors=()) -> dict:
+    """rows: (trade, side, partners, weight); weight 1 for a completed trade, less for a logged
+    offer they sent. floors: offers of yours they turned down, with what they'd have gained."""
+    n = sum(1 for r in rows if r[3] >= 1)            # completed trades
+    n_off = len(rows) - n                            # offers they sent
+    w_all = sum(r[3] for r in rows)
+    conf = (w_all + 0.5 * len(floors)) / (w_all + 0.5 * len(floors) + 3)
     prof = {
-        "n_trades": n, "confidence": round(conf, 2), "tags": [], "notes": [],
+        "n_trades": n, "n_offers": n_off, "n_floors": len(floors), "confidence": round(conf, 2), "tags": [], "notes": [],
         "pos_affinity": {p: 0.0 for p in POSITIONS}, "pick_affinity": 0.0, "youth_affinity": 0.0,
         "consolidation": 0.0, "value_edge": 0.0, "window_signal": 0.0, "partners": {},
-        "trade_ids": [t["id"] for t, _, _ in rows], "new_manager": first_season > league_first,
+        "trade_ids": [t["id"] for t, _, _, w in rows if w >= 1], "new_manager": first_season > league_first,
         "first_season": first_season,
     }
     if prof["new_manager"]:
         prof["notes"].append(f"Took over this team in {first_season}; only their own trades are counted.")
-    if n == 0:
+    if not rows and not floors:
         prof["tags"].append("No trade history")
         prof["notes"].append("Hasn't made a trade yet. Expect a fair-value, low-risk offer to be needed.")
+        return prof
+    if not rows:  # only offers they turned down: a floor, nothing else to learn from
+        prof["value_edge"] = round(max(f["gain"] for f in floors) + 0.05, 3)
+        prof["tags"].append("No trade history")
+        _floor_notes(prof, floors)
         return prof
 
     count_diff, edges, fewer = [], [], 0
@@ -175,40 +194,46 @@ def _profile(rows, uid, names, my_uid, first_season, league_first, season) -> di
     age_r = age_s = w_r = w_s = 0.0
     redraft_net = 0.0
     partners = Counter()
-    for t, s, ps in rows:
+    for t, s, ps, w in rows:
         nr, ns = len(s["received"]), len(s["sent"])
-        count_diff.append(nr - ns)
-        fewer += nr < ns
+        count_diff.append(w * (nr - ns))
+        fewer += w >= 1 and nr < ns
         size = max(s["recv_value"], s["sent_value"], 1)
-        edges.append((s["recv_value"] - s["sent_value"]) / size)
+        edges.append(w * (s["recv_value"] - s["sent_value"]) / size)
         for a in s["received"]:
-            pos_net[a["pos"]] += a["value"]
-            volume += a["value"]
-            redraft_net += a["redraft"]
+            pos_net[a["pos"]] += w * a["value"]
+            volume += w * a["value"]
+            redraft_net += w * a["redraft"]
             if a["age"] is not None:
-                age_r += a["age"] * a["value"]
-                w_r += a["value"]
+                age_r += w * a["age"] * a["value"]
+                w_r += w * a["value"]
             if a["kind"] == "pick":
-                pick_net += a["value"]
+                pick_net += w * a["value"]
         for a in s["sent"]:
-            pos_net[a["pos"]] -= a["value"]
-            volume += a["value"]
-            redraft_net -= a["redraft"]
+            pos_net[a["pos"]] -= w * a["value"]
+            volume += w * a["value"]
+            redraft_net -= w * a["redraft"]
             if a["age"] is not None:
-                age_s += a["age"] * a["value"]
-                w_s += a["value"]
+                age_s += w * a["age"] * a["value"]
+                w_s += w * a["value"]
             if a["kind"] == "pick":
-                pick_net -= a["value"]
-        partners.update(p for p in ps if p)
+                pick_net -= w * a["value"]
+        if w >= 1:
+            partners.update(p for p in ps if p)
 
     volume = volume or 1
-    prof["consolidation"] = round(_clip(-sum(count_diff) / n / 1.5), 2)  # + = gets fewer, better pieces
+    prof["consolidation"] = round(_clip(-sum(count_diff) / w_all / 1.5), 2)  # + = gets fewer, better pieces
     prof["pick_affinity"] = round(_clip(pick_net / volume * 2.5), 2)
     age_delta = (age_r / w_r if w_r else 25) - (age_s / w_s if w_s else 25) if (w_r and w_s) else 0.0
     prof["avg_age_delta"] = round(age_delta, 1)
     prof["youth_affinity"] = round(_clip(-age_delta / 3), 2)
     prof["pos_affinity"] = {p: round(_clip(pos_net.get(p, 0) / volume * 2.5), 2) for p in POSITIONS}
-    prof["value_edge"] = round(sum(edges) / n, 3)
+    edge = sum(edges) / w_all
+    for f in floors:  # they turned down a deal that gave them f["gain"]: they want more than that
+        floor = f["gain"] + 0.05
+        if edge < floor:
+            edge = (edge * w_all + floor * 0.5) / (w_all + 0.5)
+    prof["value_edge"] = round(edge, 3)
     prof["window_signal"] = round(_clip((-prof["youth_affinity"] - prof["pick_affinity"]) / 2 * 1.5) * conf, 2)
     prof["partners"] = {names.get(p, p): c for p, c in partners.most_common()}
     prof["with_me"] = partners.get(my_uid, 0) if my_uid else 0
@@ -222,6 +247,9 @@ def _profile(rows, uid, names, my_uid, first_season, league_first, season) -> di
     elif per <= 1.5:
         tags.append("Rarely trades")
     notes.append(f"{n} trade{'s' if n != 1 else ''} since {first_season} ({per:.1f}/season).")
+    if n_off:
+        notes.append(f"Plus {n_off} offer{'s' if n_off != 1 else ''} they sent you (logged), counted at half weight.")
+    _floor_notes(prof, floors)
     if prof["consolidation"] >= 0.3:
         tags.append("Consolidator")
         notes.append(f"Got back fewer pieces than they sent in {fewer} of {n} trades. Offer them one stud for several assets.")
@@ -249,16 +277,22 @@ def _profile(rows, uid, names, my_uid, first_season, league_first, season) -> di
         notes.append(f"Has been moving {dump}s out.")
     if prof["value_edge"] >= 0.08:
         tags.append("Shark")
-        notes.append(f"Has come out ahead by about {prof['value_edge'] * 100:.0f}% per trade (by today's values). Expect hard negotiating.")
+        notes.append(f"Has come out ahead by about {prof['value_edge'] * 100:.0f}% per trade{' (with the offers they turned down)' if floors else ''}. Expect hard negotiating.")
     elif prof["value_edge"] <= -0.08:
         tags.append("Generous")
-        notes.append(f"Has given up about {abs(prof['value_edge']) * 100:.0f}% per trade (by today's values). Room to ask for more.")
+        notes.append(f"Has given up about {abs(prof['value_edge']) * 100:.0f}% per trade. Room to ask for more.")
     if prof["partners"]:
         top, cnt = next(iter(prof["partners"].items()))
         if cnt >= 2:
             notes.append(f"Most frequent partner: {top} ({cnt} trades).")
     if prof.get("with_me"):
         notes.append(f"Has traded with you {prof['with_me']} time{'s' if prof['with_me'] != 1 else ''}.")
-    if n < 3:
+    if w_all < 3:
         notes.append("Small sample: tendencies are only lightly applied.")
     return prof
+
+
+def _floor_notes(prof, floors):
+    for f in sorted(floors, key=lambda f: f["date"], reverse=True)[:3]:
+        g = f["gain"] * 100
+        prof["notes"].append(f"Turned down your offer on {f['date']} that {'gave them' if g >= 0 else 'cost them'} about {abs(g):.0f}% by values then.")

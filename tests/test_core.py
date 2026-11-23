@@ -739,3 +739,114 @@ def test_goal_plan_values_and_pools():
     assert now.val(pick) == 0 and not now.plays(pick)  # picks don't score this season
     assert now.val(vet) == 6000 and now.worth(vet) == 2000  # win now: production in the lineup, dynasty value as roster value
     assert goalplan._mix([1, 2, 3, 4], [4, 3, 2, 1], 3) == [1, 4, 2]
+
+
+def test_logged_offers_weigh_half_and_rejections_set_a_floor():
+    from app import offers, tendencies
+    a = lambda pos, v, age=25.0, kind="player": {"kind": kind, "pos": pos, "value": v, "redraft": v, "age": age}
+    side = lambda recv, sent: {"received": recv, "sent": sent, "recv_value": sum(x["value"] for x in recv), "sent_value": sum(x["value"] for x in sent)}
+    trade = ({"id": "t1"}, side([a("WR", 1000)], [a("RB", 1000)]), ["x"], 1.0)  # an even trade
+    p0 = tendencies._profile([trade], "u", {}, "me", 2025, 2025, 2026)
+    assert p0["value_edge"] == 0 and p0["n_offers"] == 0
+    # An offer they sent, asking 20% in their favor, at half weight: edge = 0.5 * 0.2 / 1.5.
+    offer = ({"id": "offer:1"}, side([a("WR", 1000)], [a("QB", 800)]), ["me"], offers.OFFER_WEIGHT)
+    p1 = tendencies._profile([trade, offer], "u", {}, "me", 2025, 2025, 2026)
+    assert p1["n_trades"] == 1 and p1["n_offers"] == 1 and abs(p1["value_edge"] - round(0.1 / 1.5, 3)) < 1e-9
+    assert p1["partners"] == {"x": 1}  # offers aren't trades with you
+    # They turned down a deal that gave them +10%: their edge moves toward 15%.
+    p2 = tendencies._profile([trade], "u", {}, "me", 2025, 2025, 2026, floors=[{"date": "2026-08-01", "gain": 0.10}])
+    assert p2["value_edge"] == round(0.15 * 0.5 / 1.5, 3) and p2["confidence"] > p0["confidence"]
+    assert any("Turned down your offer on 2026-08-01" in n for n in p2["notes"])
+    # How each offer counts.
+    assert offers.counts({"sent_by": "them", "outcome": "pending"}) == "offer"
+    assert offers.counts({"sent_by": "me", "outcome": "declined"}) == "floor"
+    assert offers.counts({"sent_by": "me", "outcome": "pending"}) is None
+    assert offers.counts({"sent_by": "them", "outcome": "accepted"}) is None
+
+
+def test_old_dynastyprocess_files_dont_break_value_history(monkeypatch):
+    from types import SimpleNamespace
+    from app import history
+    monkeypatch.setattr(history, "cached", lambda key, ttl, fetch, *a: fetch())
+    files = {
+        "2019": "﻿mergename,pos,team,age,dynoECR,dyno2QBECR\nPat Mahomes,QB,KC,23,1,1\n",       # rankings only
+        "2020a": '"player","pos","value_1qb","value_2qb"\n"Patrick Mahomes","QB","9000","9500"\n',  # no fp_id yet
+        "2021": '"player","pos","value_1qb","value_2qb","fp_id"\n"Patrick Mahomes","QB","9100","9600","17240"\n',
+    }
+    monkeypatch.setattr(history, "_http", SimpleNamespace(get=lambda url: SimpleNamespace(text=next(v for k, v in files.items() if f"/{k}/" in url))))
+    assert history._snapshot("2019", True) == []
+    assert history._snapshot("2020a", True) == [{"fp_id": None, "name": "Patrick Mahomes", "pos": "QB", "value": 9500.0}]
+    assert history._snapshot("2021", False)[0]["fp_id"] == "17240"
+
+
+def test_saved_leagues_keep_their_own_settings(tmp_path, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATH", tmp_path / "config.json")
+    config.save({"league_id": "111", "username": "me", "my_strategy": "rebuild", "linked_league_ids": []})
+    config.save({"league_id": "222", "username": "other", "my_strategy": "contend", "linked_league_ids": ["9"]})
+    cfg = config.load()
+    assert cfg["profiles"]["111"]["username"] == "me" and cfg["profiles"]["222"]["linked_league_ids"] == ["9"]
+    # Switching back restores that league's own settings, untouched by the other.
+    config.save(config.profile_settings("111"))
+    cfg = config.load()
+    assert (cfg["league_id"], cfg["username"], cfg["my_strategy"], cfg["linked_league_ids"]) == ("111", "me", "rebuild", [])
+    assert cfg["profiles"]["222"]["username"] == "other"
+    import pytest
+    with pytest.raises(ValueError):
+        config.remove_profile("111")  # the open league can't be forgotten
+    config.remove_profile("222")
+    assert set(config.load()["profiles"]) == {"111"}
+
+
+def test_point_rate_is_value_lost_per_point():
+    from types import SimpleNamespace
+    from app import retro
+    p = lambda pos, v, nxt, ppg: {"pos": pos, "value": v, "age_outlook": {"path": [{"typical": nxt}]},
+                                  "opp": {"role": {"games": 8, "ppg": ppg}}}
+    # 20 WRs that each lose 340 a year while scoring 10 a game (170 a season): 2.0 per point.
+    wrs = [p("WR", 2000, 1660, 10.0) for _ in range(20)]
+    few_qbs = [p("QB", 5000, 4000, 20.0) for _ in range(3)]  # too few to calibrate: the default rate
+    lg = SimpleNamespace(teams={1: {"players": wrs + few_qbs}})
+    rates = retro.point_rates(lg)
+    assert rates["WR"] == 2.0 and rates["QB"] == retro.POINT_RATES["QB"]
+
+
+def test_trades_sent_straight_back_are_undone():
+    from app import retro
+    t = lambda tid, ms, adds, drops: {"transaction_id": tid, "status_updated": ms, "adds": adds, "drops": drops, "draft_picks": []}
+    day = 86400000
+    trades = [t("a", 0, {"1": 3, "2": 3}, {"1": 5, "2": 5}),            # 3 gets two players from 5
+              t("b", day // 100, {"1": 5, "2": 5}, {"1": 3, "2": 3}),   # minutes later, both go back
+              t("c", 2 * day, {"9": 3}, {"9": 4}),                       # a real trade
+              t("d", 40 * day, {"9": 4}, {"9": 3})]                      # sent back, but weeks later: a new deal
+    out = retro._undone(trades)
+    assert set(out) == {"a", "b"}
+
+
+def test_trade_tree_follows_returns_and_draws_each_deal_once():
+    from app import tradetree
+    held = lambda now: {"status": "held", "terminal": now}
+    A = lambda kind, aid, frm, now=100, ret=None, pick=None: {"kind": kind, "id": aid, "name": aid, "pos": "WR" if kind == "player" else "PICK",
+                                                             "then": 100, "now": now, "points": 10, "ret": ret or held(now), "from": frm, "pick": pick}
+    side = lambda rid, recv: {"roster_id": rid, "manager": f"m{rid}", "user_id": f"u{rid}", "received": recv}
+    trades = [
+        # 1. Team 1 trades star S to team 2 for two firsts.
+        {"id": "t1", "date": "2024-01-01", "ts": 1, "season": "2024", "sides": [
+            side(1, [A("pick", "2025-1-2", 2), A("pick", "2026-1-2", 2)]), side(2, [A("player", "S", 1)])]},
+        # 2. Team 1 sends the 2025 first (drafted as player Y) to team 3 for Z.
+        {"id": "t2", "date": "2024-06-01", "ts": 2, "season": "2024", "sides": [
+            side(1, [A("player", "Z", 3)]), side(3, [A("player", "Y", 1)])]},
+        # 3. Team 1 sends Z and the 2026 first, from different branches, together to team 4 for W.
+        {"id": "t3", "date": "2025-01-01", "ts": 3, "season": "2025", "sides": [
+            side(1, [A("player", "W", 4, now=900)]), side(4, [A("player", "Z", 1), A("pick", "2026-1-2", 1)])]},
+    ]
+    trades[0]["sides"][0]["received"][0]["pick"] = {"became_id": "Y"}
+    T = tradetree.build({"trades": trades}, "t1")
+    tree = T["sides"][0]["tree"]
+    assert [d["id"] for d in tree["deals"]] == ["t2", "t3"] or [d["id"] for d in tree["deals"]] == ["t2"]
+    # t3 is drawn exactly once, and the summary counts W once.
+    def deals(h): return [d["id"] for d in h["deals"]] + [x for d in h["deals"] for x in deals(d["got"])]
+    assert deals(tree).count("t3") == 1
+    S = T["sides"][0]["summary"]
+    assert [a["name"] for a in S["held"]] == ["W"] and S["held_value"] == 900

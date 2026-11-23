@@ -96,11 +96,19 @@ def _inverse(f, hi: float = 30000.0):
 
 # ---------------------------------------------------------------- analysis
 def _sides(lg) -> list[dict]:
-    """Trade sides with sent/received valued in each calculator's numbers on the trade day."""
-    if not lg.trades:
+    """Trade sides with sent/received valued in each calculator's numbers on the trade day.
+    Logged offers (offers.py) are included for the partner's side only: one they proposed
+    counts like a trade they agreed to, one they turned down counts the other way."""
+    try:
+        from . import offers
+        logged = offers.as_transactions(lg)
+    except Exception:
+        logged = []
+    txs = list(lg.trades or []) + logged
+    if not txs:
         return []
     days = {tx["transaction_id"]: dt.datetime.fromtimestamp((tx.get("status_updated") or tx.get("created") or 0) / 1000).date().isoformat()
-            for tx in lg.trades}
+            for tx in txs}
     first = min(days.values())
     dp = history.value_history(lg, dt.date.fromisoformat(first) - dt.timedelta(days=14), raw=True)
     dp_dates, dp_vals = dp["dates"], dp["values"]
@@ -113,7 +121,7 @@ def _sides(lg) -> list[dict]:
 
     # Every player traded, with the latest day we need his KTC value for.
     need = {}
-    for tx in lg.trades:
+    for tx in txs:
         ms = tx.get("status_updated") or tx.get("created") or 0
         for pid in tx.get("adds") or {}:
             a = tendencies._hist_asset(lg, "player", pid, ms)
@@ -148,9 +156,10 @@ def _sides(lg) -> list[dict]:
     p = lg.cfg["consolidation_exponent"]
     names = tendencies._manager_names(lg)
     out = []
-    for tx in lg.trades:
+    for tx in txs:
         ms = tx.get("status_updated") or tx.get("created") or 0
         day = days[tx["transaction_id"]]
+        offer = tx.get("_offer")
         by = {rid: {"sent": [], "recv": []} for rid in tx.get("roster_ids") or []}
         for pid, to in (tx.get("adds") or {}).items():
             a = tendencies._hist_asset(lg, "player", pid, ms)
@@ -181,9 +190,13 @@ def _sides(lg) -> list[dict]:
             if not s["recv"] or not s["sent"]:
                 continue
             uid = tx["roster_owner"].get(str(rid))
+            if offer and uid != offer["user_id"]:
+                continue  # an offer says something about the other manager, not about you
+            sign = offer["sign"] if offer else 1
             out.append({"tx": tx["transaction_id"], "date": day, "user_id": uid, "manager": names.get(uid, f"Team {rid}"),
                         "recv": [_brief(a) for a in s["recv"]], "sent": [_brief(a) for a in s["sent"]],
-                        "gain": {k: round(v * 100, 1) for k, v in g.items()}, "diff": g["ktc"] - g["dynastyprocess"]})
+                        "gain": {k: round(v * 100, 1) for k, v in g.items()}, "diff": sign * (g["ktc"] - g["dynastyprocess"]),
+                        "offer": ("proposed" if sign > 0 else "turned down") if offer else None})
     return out
 
 
@@ -217,12 +230,13 @@ def analyze(lg) -> dict:
         managers.append({"roster_id": t["roster_id"], "user_id": t["owner_id"], "manager": t["manager"],
                          "is_me": bool(lg.me and t is lg.me), **v,
                          "avg_gain": {s: round(statistics.mean(r["gain"][s] for r in rows), 1) if rows else None for s in SOURCES},
-                         "trades": [{k: r[k] for k in ("date", "recv", "sent", "gain")} for r in sorted(rows, key=lambda r: r["date"], reverse=True)]})
+                         "trades": [{k: r[k] for k in ("date", "recv", "sent", "gain", "offer")} for r in sorted(rows, key=lambda r: r["date"], reverse=True)]})
     managers.sort(key=lambda m: (m["lean"] is None, -abs(m["t"])))
     # League-wide: which calculator makes completed trades look closer to even.
     trades = defaultdict(list)
     for s in sides:
-        trades[s["tx"]].append(s)
+        if not s["tx"].startswith("offer:"):  # league-wide stats: completed trades only
+            trades[s["tx"]].append(s)
     closer = {"ktc": 0, "dynastyprocess": 0}
     gaps = {src: [] for src in SOURCES}
     for ss in trades.values():

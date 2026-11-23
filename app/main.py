@@ -13,8 +13,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (agenda, buylow, calcfit, checks, config, counter, deadline, draftday, draftprep, drafts, feed, future, health, lineup, live, market,
-               goalplan, offseason, opportunity, pickhistory, pickups, pitch, plan, playerstats, rankings, recap, records, retro, rookieclass, roster, season, seasonal,
-               secondhalf, store, suggest, target, track, trade, waivers, wrapped)
+               goalplan, journey, offers, offseason, opportunity, pickhistory, pickups, pitch, plan, playerstats, rankings, recap, records, retro, rookieclass, roster, season, seasonal,
+               secondhalf, sleeper, store, suggest, target, track, trade, tradetree, waivers, wrapped)
 from .config import ROOT
 from .league import League
 from .values import SOURCE_LABELS
@@ -167,6 +167,15 @@ def player(pid: str):
     })
 
 
+@app.get("/api/player/{pid}/history")
+def player_history(pid: str):
+    """Every move he's made in this league: drafted, traded, claimed, picked up, dropped."""
+    lg = league()
+    if pid not in lg.players_db:
+        raise HTTPException(404, "No such player")
+    return _clean(journey.player(lg, pid))
+
+
 @app.get("/api/player/{pid}/stats")
 def player_stats(pid: str):
     """His game log and season totals (this season, or last until week 1 is done)."""
@@ -246,6 +255,79 @@ def plan_next(body: PlanIn):
     if not lg.me:
         raise HTTPException(400, "Your username wasn't found in the league; check Settings.")
     return _clean(plan.next_trades(lg, [t.model_dump() for t in body.trades]))
+
+
+class OfferIn(BaseModel):
+    b_rid: int
+    a_gives: list[AssetRef]   # what you'd send
+    b_gives: list[AssetRef]   # what you'd get
+    date: str                 # YYYY-MM-DD: the offer is valued on this day
+    sent_by: str              # them | me
+    outcome: str              # declined | countered | accepted | pending | withdrawn
+    note: str = ""
+
+
+class OfferUpdate(BaseModel):
+    date: str | None = None
+    sent_by: str | None = None
+    outcome: str | None = None
+    note: str | None = None
+
+
+def _offers(lg):
+    return _memo("offers", lg, lambda: _clean(offers.valued(lg)))
+
+
+@app.get("/api/offers")
+def offer_log():
+    """Offers you've logged, valued on their dates and now."""
+    lg = league()
+    return {"offers": _offers(lg), "outcomes": offers.OUTCOMES, "weight": offers.OFFER_WEIGHT}
+
+
+@app.get("/api/offers/assets")
+def offer_assets():
+    """Every player and pick an offer can name, wherever it is now (for logging past offers)."""
+    lg = league()
+    return _memo("offer-assets", lg, lambda: _clean(offers.catalog(lg)))
+
+
+@app.post("/api/offers")
+def offer_add(body: OfferIn):
+    lg = league()
+    if not lg.me:
+        raise HTTPException(400, "Your username wasn't found in the league; check Settings.")
+    them = lg.teams.get(body.b_rid)
+    if not them or them is lg.me:
+        raise HTTPException(400, "Pick the other team in the offer.")
+    row = {"date": body.date, "user_id": them["owner_id"], "roster_id": body.b_rid, "sent_by": body.sent_by, "outcome": body.outcome,
+           "my_gives": [a.model_dump() for a in body.a_gives], "my_gets": [a.model_dump() for a in body.b_gives], "note": body.note.strip()}
+    try:
+        out = offers.add(lg.cfg["league_id"], row)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _rebuild()
+    return {"ok": True, "offer": out}
+
+
+@app.patch("/api/offers/{oid}")
+def offer_update(oid: str, body: OfferUpdate):
+    try:
+        out = offers.update(league().cfg["league_id"], oid, body.model_dump())
+    except KeyError:
+        raise HTTPException(404, "No such offer")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _rebuild()
+    return {"ok": True, "offer": out}
+
+
+@app.delete("/api/offers/{oid}")
+def offer_delete(oid: str):
+    if not offers.delete(league().cfg["league_id"], oid):
+        raise HTTPException(404, "No such offer")
+    _rebuild()
+    return {"ok": True}
 
 
 @app.get("/api/plan/propose")
@@ -495,6 +577,7 @@ def scout(b: int, a: int | None = None):
         "calc": {k: cf[k] for k in ("lean", "strength", "n", "avg_gain")} if cf else None,
         "min_trades": lg.calcfit.get("min_trades"), "calc_error": lg.calcfit_error, "gaps": gaps,
         "odds": {k: odds[k] for k in ("playoff_pct", "title_pct", "proj_wins", "avg_slot")} if odds else None,
+        "offers": [o for o in _offers(lg) if o["user_id"] == them["owner_id"]] if mine is lg.me else [],
     })
 
 
@@ -661,6 +744,17 @@ def trade_review():
     return {**out, "me": lg.me["owner_id"] if lg.me else None}
 
 
+@app.get("/api/trade-tree/{tid}")
+def trade_tree(tid: str):
+    """Where each side's return from a trade went next, and next, until today."""
+    lg = league()
+    R = _memo("retro", lg, lambda: _clean(retro.analyze(lg)))
+    out = tradetree.build(R, tid)
+    if not out:
+        raise HTTPException(404, "No such trade")
+    return {**out, "me": lg.me["owner_id"] if lg.me else None}
+
+
 @app.get("/api/records")
 def record_book():
     lg = league()
@@ -729,31 +823,112 @@ def overrides():
     return store.load_overrides(league().cfg["league_id"])
 
 
+def _open_league(updates: dict) -> dict:
+    """Build the league these settings describe, then save and switch to it. Building first
+    means a bad ID or username leaves the app (and every saved league) as it was. Saving
+    only ever writes the profile of the league being opened."""
+    new = config.merged(updates)
+    try:
+        lg = League(new)
+    except Exception as e:
+        why = (f"Sleeper has no league with ID {new['league_id']}. Check the ID"
+               if "404" in str(e) or "no league" in str(e) or "NoneType" in str(e) else str(e))
+        raise HTTPException(400, f"Couldn't load that league, so nothing was saved. {why}.")
+    cfg = config.save(updates)
+    lid = str(cfg["league_id"])
+    config.save({"profiles": {lid: {**cfg["profiles"].get(lid, {}), "name": lg.info.get("name")}}})
+    with _lock:
+        _state["league"], _state["built"] = lg, time.time()
+    _snapshot(lg)
+    warning = None if lg.me else f"{new['username']} isn't a manager in {lg.info.get('name')}; pick your team in Settings."
+    return {"config": config.load(), "league": lg.info.get("name"), "season": lg.season, "teams": len(lg.teams), "warning": warning}
+
+
 @app.post("/api/config")
 def set_config(body: dict):
-    keys = ("league_id", "username", "linked_league_ids")
+    """Settings for the open league (and app-wide valuation settings). Switching or adding
+    leagues goes through /api/leagues, so a typo here can't overwrite another league."""
+    body = {k: v for k, v in body.items() if k not in ("league_id", "profiles")}
     new, old = config.merged(body), config.load()
-    if any(new.get(k) != old.get(k) for k in keys):
-        # Load the new league before saving, so a bad ID doesn't leave the app broken.
-        # Cached data is reused; Refresh forces a re-download.
-        try:
-            lg = League(new)
-        except Exception as e:
-            why = (f"Sleeper has no league with ID {new['league_id']}. Check the ID"
-                   if "404" in str(e) or "no league" in str(e) else str(e))
-            raise HTTPException(400, f"Couldn't load that league, so nothing was saved. {why}.")
-        cfg = config.save(body)
-        config.save({"profiles": {**cfg["profiles"], str(cfg["league_id"]): {
-            **cfg["profiles"].get(str(cfg["league_id"]), {}), "name": lg.info.get("name")}}})
-        with _lock:
-            _state["league"], _state["built"] = lg, time.time()
-    else:
-        cfg = config.save(body)
-        _rebuild()
+    if any(new.get(k) != old.get(k) for k in ("username", "linked_league_ids")):
+        return _open_league(body)
+    cfg = config.save(body)
+    _rebuild()
     lg = league()
-    user, name = cfg["username"], lg.info.get("name")
-    warning = None if lg.me else f"{user} isn't a manager in {name}; check the username."
+    warning = None if lg.me else f"{cfg['username']} isn't a manager in {lg.info.get('name')}; pick your team in Settings."
     return {"config": cfg, "league": lg.info.get("name"), "season": lg.season, "teams": len(lg.teams), "warning": warning}
+
+
+@app.get("/api/leagues")
+def saved_leagues():
+    cfg = config.load()
+    return {"active": str(cfg["league_id"]),
+            "leagues": [{"league_id": lid, **p} for lid, p in cfg["profiles"].items()]}
+
+
+@app.get("/api/leagues/lookup")
+def league_lookup(league_id: str):
+    """A league's name and teams, straight from Sleeper, so you can pick yours before adding it."""
+    lid = league_id.strip()
+    if not lid.isdigit():
+        raise HTTPException(400, "A Sleeper league ID is a long number, e.g. 1327705946058686464.")
+    try:
+        info = sleeper.league(lid)
+        if not info:
+            raise ValueError
+        users = {u["user_id"]: u for u in sleeper.users(lid) or []}
+        rosters = sleeper.rosters(lid) or []
+    except Exception:
+        raise HTTPException(400, f"Sleeper has no league with ID {lid}. Check the ID.")
+    teams = []
+    for r in rosters:
+        u = users.get(r.get("owner_id")) or {}
+        if not u:
+            continue  # an orphaned team has no manager to view as
+        teams.append({"roster_id": r["roster_id"], "username": u.get("display_name"),
+                      "team_name": (u.get("metadata") or {}).get("team_name") or "", "wins": (r.get("settings") or {}).get("wins")})
+    teams.sort(key=lambda t: (t["username"] or "").lower())
+    saved = config.load()["profiles"].get(lid)
+    return {"league_id": lid, "name": info.get("name"), "season": info.get("season"), "status": info.get("status"),
+            "total_rosters": info.get("total_rosters"), "teams": teams, "saved": bool(saved),
+            "saved_username": (saved or {}).get("username")}
+
+
+class LeagueIn(BaseModel):
+    league_id: str
+    username: str
+    my_strategy: str = "auto"
+    linked_league_ids: list[str] = []
+
+
+@app.post("/api/leagues")
+def add_league(body: LeagueIn):
+    """Add a league (or re-add one) and open it, viewing as the chosen team."""
+    lid = body.league_id.strip()
+    if body.my_strategy not in ("auto", "rebuild", "contend"):
+        raise HTTPException(400, "Strategy must be auto, rebuild or contend.")
+    return _open_league({"league_id": lid, "username": body.username.strip(), "my_strategy": body.my_strategy,
+                         "linked_league_ids": [x.strip() for x in body.linked_league_ids if x.strip()]})
+
+
+@app.post("/api/leagues/{league_id}/open")
+def open_saved_league(league_id: str):
+    try:
+        updates = config.profile_settings(league_id)
+    except KeyError:
+        raise HTTPException(404, "That league isn't saved; add it first.")
+    return _open_league(updates)
+
+
+@app.delete("/api/leagues/{league_id}")
+def forget_league(league_id: str):
+    try:
+        config.remove_profile(league_id)
+    except KeyError:
+        raise HTTPException(404, "That league isn't saved.")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
 
 
 @app.post("/api/refresh")

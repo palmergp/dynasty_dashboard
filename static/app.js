@@ -457,9 +457,12 @@ async function loadScout(ov, t) {
       <div><h3>${hint("How they trade", HELP.tendencies)}</h3>
         ${td.tags && td.tags.length ? `<div>${tags(td.tags)}</div>` : ""}
         ${(td.notes || []).length ? `<ul class="notes">${td.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : '<p class="small muted">No trade history yet.</p>'}
-        ${t.manager_note ? `<p class="small"><b>Your note:</b> ${esc(t.manager_note)}</p>` : ""}</div>
+        ${t.manager_note ? `<p class="small"><b>Your note:</b> ${esc(t.manager_note)}</p>` : ""}
+        ${S && S.offers && S.offers.length ? `<p class="small"><b>Offers logged</b> (<a href="#/offers">log</a>):</p><ul class="notes">${S.offers.slice(0, 4).map(o =>
+          `<li>${esc(o.date)}: ${o.sent_by === "them" ? `they offered ${o.get.map(a => esc(a.name)).join(" + ")} for your ${o.give.map(a => esc(a.name)).join(" + ")}` : `you offered ${o.give.map(a => esc(a.name)).join(" + ")} for ${o.get.map(a => esc(a.name)).join(" + ")}`}
+            (<span class="${signCls(o.then.pct)}">${pct(o.then.pct, 0)}</span> for you then) · ${esc(o.outcome_label.toLowerCase())}</li>`).join("")}</ul>` : ""}</div>
       <div><h3>${hint("Calculator", HELP.calcLean)}</h3>${calc}
-        <p class="muted small">From their past trades, valued on each calculator on the trade date. FantasyCalc keeps no history, so it can't be checked.</p></div>
+        <p class="muted small">From their past trades (and offers you've logged), valued on each calculator on that date. FantasyCalc keeps no history, so it can't be checked.</p></div>
     </div>`;
   // Mark the over- and underrated assets in the pickers too.
   if (G) for (const [side, xs, cls] of [["aGives", G.offer, "delta-pos"], ["bGives", G.ask, "delta-neg"]])
@@ -505,7 +508,9 @@ async function runEval() {
       ${r.notes.length ? `<ul class="notes">${r.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
     </div>
     ${tr.a === state.ov.me && (tr.aGives.length || tr.bGives.length) ? `<div class="row" style="margin:0 0 12px"><button id="plan-add">Add to trade plan</button>
-      <span class="muted small">Line up several trades and see what they do together on <a href="#/plan">Plan</a>${loadPlan().length ? ` (${loadPlan().length} in your plan)` : ""}.</span></div>` : ""}
+      ${tr.aGives.length && tr.bGives.length ? `<button id="offer-log">Log as an offer</button>` : ""}
+      <span class="muted small">Line up several trades and see what they do together on <a href="#/plan">Plan</a>${loadPlan().length ? ` (${loadPlan().length} in your plan)` : ""}. Got this offer, or sent it? Log it for their profile.</span></div>
+      ${tr.aGives.length && tr.bGives.length ? offerFormHTML() : ""}` : ""}
     <div class="grid g2">${side(A, r.b_gives)}${side(B, r.a_gives)}</div>
     ${tr.aGives.length && tr.bGives.length ? `<div class="card"><div class="row spread"><div><h2>Counter-offer</h2>
       <p class="muted small">The smallest changes that make this work for both sides: ${esc(A.manager)} gains at least 3% in team-context value, and ${esc(B.manager)} would accept about 45%+ of the time.</p></div>
@@ -518,6 +523,7 @@ async function runEval() {
   if (cb) cb.onclick = runCounter;
   const pb = $("#pitch-btn");
   if (pb) pb.onclick = runPitch;
+  wireOfferForm(tr);
   const pa = $("#plan-add");
   if (pa) pa.onclick = () => {
     const plan = loadPlan();
@@ -661,12 +667,16 @@ function wirePlayers() {
 Object.assign(HELP, {
   atTime: "Value gap on the day of the trade: what each side received minus what it sent, both valued as packages (with the stud premium) at the weekly snapshot on or before the trade date.",
   peakGap: "The most lopsided this trade has been at any weekly snapshot since it was made, and who was ahead then.",
-  today: "Value gap at the latest weekly snapshot. This decides who 'won': a trade is even when the gap is under 250 or under 8% of the bigger side.",
+  peakFleece: "Trades ranked by their peak gap: the most lopsided each has been at any weekly snapshot since it was made (value received minus value sent, as packages with the stud premium). A trade that looked like a robbery for a season still counts even if values have since evened out. Each player shows his value at the time → at the peak → today.",
+  today: "Value gap at the latest weekly snapshot: what each side received minus what it sent, valued today.",
+  totalReturn: "Who got more out of the deal, like an investment: for everything a side received, the fantasy points it scored in their starting lineup (converted to value at the going rate) plus its value when they let it go (traded or dropped) or today if they still hold it. A retired player keeps the points he scored instead of dragging the side to zero, and selling at the right time counts. This decides who won: a trade is even when the gap is under 250 or under 8% of the bigger side.",
+  pointRate: "The going rate for a fantasy point: what a typical player at that position loses in value over a year, divided by a season of his points, from this league's rosters this season. A fairly priced player breaks even: his production makes up for his decline.",
+  netTotal: "Sum of this manager's total-return gaps across all their trades: production plus value kept or cashed out, minus the same for what they gave up.",
   netThen: "Sum of this manager's value gaps on trade day, across all their trades. Positive = they usually got more value at the time.",
   netNow: "Sum of this manager's value gaps today, across all their trades. Positive = what they traded for is worth more now than what they gave up.",
   ptsGained: "Fantasy points the players they traded for scored in their starting lineup while they held them. Picks count once the player drafted with them plays for that team.",
   ptsGiven: "Fantasy points the players they traded away scored in the other team's starting lineup.",
-  record: "Trades won, lost and even, judged by today's value gap.",
+  record: "Trades won, lost and even, judged by total return.",
 });
 state.tr = { season: "all", mgr: "", all: false };
 function setTr(k, v) { state.tr[k] = v; if (k !== "all") state.tr.all = false; route(); }
@@ -684,42 +694,52 @@ function reviewCard(t, me) {
   return `<div class="card${mine ? " me-card" : ""}">
     <div class="row spread"><div><b>${esc(t.date)}</b> <span class="muted small">${t.season}${t.week ? ` wk ${t.week}` : ""}</span>
       ${t.before_history ? ` <span class="badge res-even" ${tipAttr("Made before value history starts, so 'at the time' uses the first available snapshot.")}>early</span>` : ""}</div>
-      <div>${t.now.leader ? `${esc(t.now.leader)} won` : "Even so far"}</div></div>
+      <div>${t.undone ? `<span class="badge res-even" ${tipAttr("Everything in it went straight back soon after, so it isn't counted in records or anyone's results.")}>Undone</span> <span class="muted small">reversed ${esc(t.undone)}</span>`
+        : t.total.leader ? `<b>${esc(t.total.leader)} won</b>` : "Even so far"}</div></div>
     <div class="moments">
+      <div><div class="k">${hint("Total return", HELP.totalReturn)}</div><div class="v">${gapTxt(t.total)}</div></div>
       <div><div class="k">${hint("At the time", HELP.atTime)}</div><div class="v">${gapTxt(t.then)}</div></div>
       <div><div class="k">${hint("Peak gap", HELP.peakGap)} · ${esc(t.peak.date)}</div><div class="v">${gapTxt(t.peak)}</div></div>
       <div><div class="k">${hint("Today", HELP.today)}</div><div class="v">${gapTxt(t.now)}</div></div>
     </div>
     <div class="tsides" style="grid-template-columns:repeat(${t.sides.length},minmax(0,1fr))">
       ${t.sides.map(s => `<div><div class="side-h">${esc(s.manager)} ${resBadge(s.result)} <span class="muted small">gets</span></div>
-        <table data-nosort class="small"><tbody>${s.received.map(a => `<tr><td>${posBadge(a.pos)}</td><td>${pName(a)}</td>
+        <table data-nosort class="small"><tbody>${s.received.map(a => `<tr><td>${posBadge(a.pos)}</td><td>${pName(a)}<div class="muted">${retStatus(a.ret)}</div></td>
           <td class="num muted">${fmt(a.then)} →</td><td class="num"><b>${fmt(a.now)}</b></td><td class="num muted">${a.points ? a.points.toFixed(0) + " pts" : ""}</td></tr>`).join("")
           || '<tr><td class="muted">Nothing</td></tr>'}</tbody></table>
         ${s.faab ? `<div class="small muted">+ $${s.faab} FAAB</div>` : ""}
-        <div class="small" style="margin-top:4px">Gap: ${signed(s.net_then)} then → ${signed(s.net_now)} now · ${hint(`${s.points.toFixed(0)} start pts`, HELP.ptsGained)}</div></div>`).join("")}
+        <div class="small" style="margin-top:4px">${hint("Total return", HELP.totalReturn)}: ${fmt(s.ret.points)} pts (≈${fmt(s.ret.production)}) + ${fmt(s.ret.exited)} cashed out + ${fmt(s.ret.held)} still held = <b>${fmt(s.ret.total)}</b> · net ${signed(s.ret.net)}</div>
+        <div class="small muted">Value gap: ${signed(s.net_then)} then → ${signed(s.net_now)} now</div></div>`).join("")}
     </div>
-    <details class="tableview" data-trade="${esc(t.id)}"><summary>Value over time</summary><div class="tr-chart"></div></details>
+    <div class="row spread" style="align-items:center"><details class="tableview" data-trade="${esc(t.id)}" style="flex:1"><summary>Value over time</summary><div class="tr-chart"></div></details>
+      <a class="small" href="#/tree/${esc(t.id)}">Trade tree →</a></div>
   </div>`;
 }
+
+// Where a received asset ended up, for total return: still held, or traded/dropped (and its value then).
+const retStatus = r => !r ? "" : r.status === "held" ? `still held · ${fmt(r.terminal)}` : `${r.status} ${esc(r.exit)} at ${fmt(r.terminal)}`;
 
 async function viewHistory() {
   const R = await reviewData();
   const tr = state.tr, me = R.me;
   const seasons = [...new Set(R.trades.map(t => String(t.season)))].sort();
   const shown = R.trades.filter(t => (tr.season === "all" || String(t.season) === tr.season) && (!tr.mgr || t.sides.some(s => s.user_id === tr.mgr)));
-  const decided = shown.filter(t => t.now.leader).length;
-  const biggest = [...shown].sort((a, b) => b.now.gap - a.now.gap)[0];
-  const flipped = shown.filter(t => t.then.leader && t.now.leader && t.then.leader !== t.now.leader).length;
+  const real = shown.filter(t => !t.undone);
+  const decided = real.filter(t => t.total.leader).length;
+  const biggest = [...real].sort((a, b) => b.total.gap - a.total.gap)[0];
+  const flipped = real.filter(t => t.then.leader && t.total.leader && t.then.leader !== t.total.leader).length;
+  const rates = Object.entries(R.point_rates || {}).map(([p, v]) => `${p} ${v}`).join(" · ");
   setTimeout(() => drawReview(R, shown), 0);
   const limit = tr.all ? shown.length : 40;
   return `<div class="card"><h1>Trade history</h1>
-    <p class="muted">Who won each trade: the value gap ${hint("at the time", HELP.atTime)}, the ${hint("peak gap", HELP.peakGap)} since, and the gap ${hint("today", HELP.today)}.
+    <p class="muted">Who won each trade, by ${hint("total return", HELP.totalReturn)}: the points what they got scored for them plus its value when they let it go or today if they still have it. Also the value gap ${hint("at the time", HELP.atTime)}, the ${hint("peak gap", HELP.peakGap)} since, and the gap ${hint("today", HELP.today)}.
+      ${rates ? `A point is worth ${hint(rates, HELP.pointRate)} in value.` : ""}
       Values come from ${esc(R.source)}, so then and now are on one scale (they can differ a little from the blended values elsewhere). Rookie picks count at today's generic value for their round until used, then as the player drafted.
       Points are what the acquired players scored in that team's starting lineup.</p>
     <div class="tiles">
-      <div class="tile"><div class="k">Trades</div><div class="v">${shown.length}</div><div class="d muted">${decided} decided · ${shown.length - decided} even so far</div></div>
-      <div class="tile"><div class="k">Flipped since</div><div class="v">${flipped}</div><div class="d muted">the side ahead at the time is behind today</div></div>
-      ${biggest ? `<div class="tile"><div class="k">Most lopsided today</div><div class="v">+${fmt(biggest.now.gap)}</div><div class="d muted">${esc(biggest.now.leader || "–")} · ${esc(biggest.date)}</div></div>` : ""}
+      <div class="tile"><div class="k">Trades</div><div class="v">${real.length}</div><div class="d muted">${decided} decided · ${real.length - decided} even so far${shown.length > real.length ? ` · ${shown.length - real.length} undone` : ""}</div></div>
+      <div class="tile"><div class="k">Flipped since</div><div class="v">${flipped}</div><div class="d muted">the side ahead at the time lost on total return</div></div>
+      ${biggest ? `<div class="tile"><div class="k">Biggest win</div><div class="v">+${fmt(biggest.total.gap)}</div><div class="d muted">${esc(biggest.total.leader || "–")} · ${esc(biggest.date)} · total return</div></div>` : ""}
     </div></div>
   <div class="filters">
     <div><span class="flabel">Season</span><span class="seg">${[["all", "All"], ...seasons.map(s => [s, s])].map(([v, l]) =>
@@ -729,19 +749,20 @@ async function viewHistory() {
   </div>
   <div class="grid g2">
     <div class="card"><h2>Who wins trades</h2><div class="scroll"><table>
-      <thead><tr><th>Manager</th><th class="num">Trades</th><th>${hint("Record", HELP.record)}</th><th class="num">${hint("Gap then", HELP.netThen)}</th>
+      <thead><tr><th>Manager</th><th class="num">Trades</th><th>${hint("Record", HELP.record)}</th><th class="num">${hint("Total return", HELP.netTotal)}</th><th class="num">${hint("Gap then", HELP.netThen)}</th>
         <th class="num">${hint("Gap today", HELP.netNow)}</th><th class="num">${hint("Pts gained", HELP.ptsGained)}</th><th class="num">${hint("Pts given", HELP.ptsGiven)}</th></tr></thead>
       <tbody>${R.managers.map(m => `<tr class="click ${m.user_id === me ? "me" : ""}" onclick='setTr("mgr", ${JSON.stringify(m.user_id || "")})'>
         <td><b>${esc(m.manager)}</b></td><td class="num">${m.trades}</td><td data-sort="${m.won - m.lost}">${m.won}–${m.lost}–${m.even}</td>
-        <td class="num" data-sort="${m.net_then}">${signed(m.net_then)}</td><td class="num" data-sort="${m.net_now}"><b>${signed(m.net_now)}</b></td>
+        <td class="num" data-sort="${m.net_total}"><b>${signed(m.net_total)}</b></td>
+        <td class="num" data-sort="${m.net_then}">${signed(m.net_then)}</td><td class="num" data-sort="${m.net_now}">${signed(m.net_now)}</td>
         <td class="num">${fmt(m.points)}</td><td class="num">${fmt(m.points_sent)}</td></tr>`).join("")}</tbody>
     </table></div><p class="muted small">All seasons. Click a manager to see only their trades. Gaps are summed across trades.</p></div>
     <div class="card"><h2>Won at the time vs. won in hindsight</h2>
       ${legendHTML([{ label: "You", color: "var(--series-1)" }, { label: "Other managers", color: "var(--series-2)" }])}
       <div id="tr-map"></div>
-      <p class="muted small">Each manager's summed value gap on trade day (across) against today (up). Right of the line = they usually got more at the time; above it = they're ahead today.</p>
-      <details class="tableview"><summary>View as table</summary><table data-nosort><thead><tr><th>Manager</th><th class="num">Then</th><th class="num">Today</th></tr></thead>
-        <tbody>${R.managers.map(m => `<tr><td>${esc(m.manager)}</td><td class="num">${fmt(m.net_then)}</td><td class="num">${fmt(m.net_now)}</td></tr>`).join("")}</tbody></table></details>
+      <p class="muted small">Each manager's summed value gap on trade day (across) against their summed total return (up). Right of the line = they usually got more at the time; above it = they got more out of their trades in the end.</p>
+      <details class="tableview"><summary>View as table</summary><table data-nosort><thead><tr><th>Manager</th><th class="num">Then</th><th class="num">Total return</th></tr></thead>
+        <tbody>${R.managers.map(m => `<tr><td>${esc(m.manager)}</td><td class="num">${fmt(m.net_then)}</td><td class="num">${fmt(m.net_total)}</td></tr>`).join("")}</tbody></table></details>
     </div>
   </div>
   ${shown.slice(0, limit).map(t => reviewCard(t, me)).join("") || '<div class="card muted">No trades match.</div>'}
@@ -751,10 +772,10 @@ async function viewHistory() {
 function drawReview(R, shown) {
   const host = $("#tr-map");
   if (!host) return;
-  const pts = R.managers.map(m => ({ id: m.user_id, label: m.manager, x: m.net_then, y: m.net_now, highlight: m.user_id === R.me,
+  const pts = R.managers.map(m => ({ id: m.user_id, label: m.manager, x: m.net_then, y: m.net_total, highlight: m.user_id === R.me,
     color: m.user_id === R.me ? "var(--series-1)" : "var(--series-2)",
-    tip: [["Gap at the time", fmt(m.net_then)], ["Gap today", fmt(m.net_now)], ["Record", `${m.won}–${m.lost}–${m.even}`], ["Trades", String(m.trades)]] }));
-  const draw = () => scatter(host, { points: pts, refX: 0, refY: 0, xLabel: "Value gap at the time →", yLabel: "Value gap today →",
+    tip: [["Gap at the time", fmt(m.net_then)], ["Total return", fmt(m.net_total)], ["Gap today", fmt(m.net_now)], ["Record", `${m.won}–${m.lost}–${m.even}`], ["Trades", String(m.trades)]] }));
+  const draw = () => scatter(host, { points: pts, refX: 0, refY: 0, xLabel: "Value gap at the time →", yLabel: "Total return →",
     quadrants: { tr: "Won then and now", tl: "Lost then, won in hindsight", br: "Won then, faded", bl: "Lost then and now" }, title: "Trade results by manager", height: 360 });
   draw();
   onResize(draw);
@@ -775,16 +796,26 @@ function drawReview(R, shown) {
 async function viewSettings() {
   const ov = await overview(true);
   const c = ov.config;
-  const ovr = await api("/api/overrides");
+  const [ovr, L] = await Promise.all([api("/api/overrides"), api("/api/leagues")]);
   setTimeout(wireSettings, 0);
   return `<div class="grid g2">
     <div class="card"><h2>League</h2>
-      <div class="row">
-        ${Object.keys(c.profiles || {}).length > 1 ? `<label class="field">Saved leagues<select id="s-profile">
-          ${Object.entries(c.profiles).map(([id, p]) => `<option value="${esc(id)}" ${id === String(c.league_id) ? "selected" : ""}>${esc(p.name || id)}${p.username ? ` · ${esc(p.username)}` : ""}</option>`).join("")}
-        </select></label>` : ""}
-        <label class="field">Sleeper league ID<input id="s-league" value="${esc(c.league_id)}" style="width:220px"></label>
-        <label class="field">Your Sleeper username<input id="s-user" value="${esc(c.username)}"></label>
+      <p style="margin-top:0"><b>${esc(ov.league.name)}</b> <span class="muted">· ${ov.league.season} · viewing as</span> <b>${esc(c.username)}</b>
+        ${ov.me == null ? ' <span class="delta-neg small">(no team found: pick yours below)</span>' : ""}</p>
+      <div class="row" style="align-items:flex-end;flex-wrap:wrap">
+        <label class="field">Switch league<select id="s-switch">${L.leagues.map(p => `<option value="${esc(p.league_id)}" ${p.league_id === L.active ? "selected" : ""}>${esc(p.name || p.league_id)}${p.username ? ` · ${esc(p.username)}` : ""}</option>`).join("")}</select></label>
+        <button id="s-open" disabled>Open</button><button id="s-forget" disabled title="Remove from this list. Its notes and offer log are kept.">Forget</button>
+        <button class="primary" id="s-add-toggle" aria-expanded="false">+ Add a league</button>
+      </div>
+      <div id="s-add" class="sugg" hidden style="margin-top:10px"><h3 style="margin-top:0">Add a league</h3>
+        <div class="row" style="align-items:flex-end"><label class="field">Sleeper league ID<input id="s-new-id" inputmode="numeric" placeholder="e.g. 1327705946058686464" style="width:240px"></label>
+          <button id="s-lookup">Look up</button></div>
+        <p class="muted small">In Sleeper: open the league, then Settings → General, or copy the long number from the league's web address. Your other leagues aren't touched.</p>
+        <div id="s-new"></div></div>
+      <h3>This league</h3>
+      <div class="row" style="flex-wrap:wrap">
+        <label class="field">Your team<select id="s-team">${ov.me == null ? '<option value="" selected>Pick your team…</option>' : ""}${[...ov.teams].sort((a, b) => a.manager.localeCompare(b.manager)).map(t =>
+          `<option value="${esc(t.manager)}" ${t.is_me ? "selected" : ""}>${esc(t.manager)}${t.team_name && t.team_name !== t.manager ? ` · ${esc(t.team_name)}` : ""}</option>`).join("")}</select></label>
         <label class="field">Your strategy<select id="s-strat">${["auto", "rebuild", "contend"].map(s => `<option ${c.my_strategy === s ? "selected" : ""}>${s}</option>`).join("")}</select></label>
       </div>
       <label class="field" style="margin-top:8px">Linked older league IDs (optional)
@@ -793,7 +824,7 @@ async function viewSettings() {
         Its seasons become history: trades, drafts and pickups follow each manager to their current team, and old-league activity after the new league started is ignored.</p>
       <p class="muted small">History: ${(ov.league.history || []).map(h => `${h.season} ${esc(h.name)} (${h.teams})${h.linked ? " · linked" : ""}`).join(" ← ")}</p>
       <p class="muted small">${esc(ov.league.name)} · ${ov.league.season} · ${ov.league.teams} teams · ${ov.league.superflex ? "Superflex" : "1QB"} · ${ov.league.ppr} PPR · starters: ${ov.league.slots.join(", ")}</p>
-      <div class="row"><button class="primary" id="s-save-league">Save</button><button id="s-refresh">Refresh all data from Sleeper & value sources</button></div>
+      <div class="row"><button class="primary" id="s-save-league">Save this league</button><button id="s-refresh">Refresh all data from Sleeper & value sources</button></div>
       <div id="s-league-status" class="small" role="status" aria-live="polite"></div>
       <p class="muted small">Data is cached: rosters 15 min, values 12 h, player DB 24 h. Last build: ${new Date(ov.built * 1000).toLocaleString()}.</p>
     </div>
@@ -854,37 +885,72 @@ function wireSettings() {
   loadPhone();
   loadHealth();
   $$(".s-w").forEach(r => r.oninput = () => (r.nextElementSibling.textContent = r.value));
-  // Picking a saved league fills in its remembered settings; Save switches to it.
-  const prof = $("#s-profile");
-  if (prof) prof.onchange = () => {
-    const p = (state.ov.config.profiles || {})[prof.value] || {};
-    $("#s-league").value = prof.value;
-    if (p.username) $("#s-user").value = p.username;
-    if (p.my_strategy) $("#s-strat").value = p.my_strategy;
-    $("#s-linked").value = (p.linked_league_ids || []).join(", ");
-    $("#s-league-status").className = "small muted";
-    $("#s-league-status").textContent = `Click Save to switch to ${p.name || prof.value}.`;
-  };
-  $("#s-save-league").onclick = async e => {
-    const btn = e.target, status = $("#s-league-status");
-    const linked = $("#s-linked").value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
-    btn.disabled = true; btn.textContent = "Saving…";
-    status.className = "small muted";
-    status.textContent = "Loading the league… A league you haven't opened before can take a minute while every season downloads.";
-    let r;
-    try {
-      r = await api("/api/config", { method: "POST", body: { league_id: $("#s-league").value.trim(), username: $("#s-user").value.trim(), my_strategy: $("#s-strat").value, linked_league_ids: linked } });
-    } catch (err) {
-      btn.disabled = false; btn.textContent = "Save";
-      status.className = "small delta-neg"; status.textContent = err.message;
-      return;
-    }
+  // Leagues: switching, adding and forgetting never change another league's settings.
+  const status = $("#s-league-status");
+  const say = (text, cls = "small muted") => { const s = $("#s-league-status"); if (s) { s.className = cls; s.textContent = text; } };
+  const SLOW = "Loading the league… A league you haven't opened before can take a few minutes while every past season downloads.";
+  const opened = async (r, verb) => {
     invalidate();
     await route();
-    const msg = `✓ Saved. Now showing ${r.league} (${r.season}, ${r.teams} teams).`;
-    toast(r.warning ? "Saved, with a warning" : "Saved");
-    const s2 = $("#s-league-status");
-    if (s2) { s2.className = r.warning ? "small delta-neg" : "small delta-pos"; s2.textContent = r.warning ? `${msg} ${r.warning}` : msg; }
+    toast(r.warning ? `${verb}, with a warning` : verb);
+    say(r.warning ? `✓ Now showing ${r.league} (${r.season}). ${r.warning}` : `✓ Now showing ${r.league} (${r.season}, ${r.teams} teams).`, r.warning ? "small delta-neg" : "small delta-pos");
+  };
+  const busy = (btn, on, label) => { btn.disabled = on; if (label) btn.textContent = label; };
+  const sw = $("#s-switch"), openBtn = $("#s-open"), forgetBtn = $("#s-forget");
+  const syncSwitch = () => { const other = sw.value !== String(state.ov.config.league_id); openBtn.disabled = !other; forgetBtn.disabled = !other; };
+  sw.onchange = syncSwitch;
+  syncSwitch();
+  openBtn.onclick = async () => {
+    busy(openBtn, true, "Opening…"); say(SLOW);
+    try { await opened(await api(`/api/leagues/${encodeURIComponent(sw.value)}/open`, { method: "POST" }), "Switched league"); }
+    catch (err) { busy(openBtn, false, "Open"); say(err.message, "small delta-neg"); }
+  };
+  forgetBtn.onclick = async () => {
+    const name = sw.options[sw.selectedIndex].text;
+    if (!confirm(`Forget ${name}? It leaves this list; its notes and offer log are kept, so adding it again brings them back.`)) return;
+    try { await api(`/api/leagues/${encodeURIComponent(sw.value)}`, { method: "DELETE" }); invalidate(); toast("League forgotten"); route(); }
+    catch (err) { say(err.message, "small delta-neg"); }
+  };
+  const addBox = $("#s-add"), addToggle = $("#s-add-toggle");
+  addToggle.onclick = () => { addBox.hidden = !addBox.hidden; addToggle.setAttribute("aria-expanded", !addBox.hidden); if (!addBox.hidden) $("#s-new-id").focus(); };
+  const lookup = async () => {
+    const id = $("#s-new-id").value.trim(), host = $("#s-new");
+    if (!id) return;
+    host.innerHTML = '<p class="muted small">Looking it up…</p>';
+    let N;
+    try { N = await api(`/api/leagues/lookup?league_id=${encodeURIComponent(id)}`); }
+    catch (err) { host.innerHTML = `<p class="small delta-neg">${esc(err.message)}</p>`; return; }
+    host.innerHTML = `<p><b>${esc(N.name || "Unnamed league")}</b> <span class="muted">· ${esc(N.season || "")} · ${N.teams.length} teams${N.status ? ` · ${esc(N.status.replace("_", " "))}` : ""}</span>
+        ${N.saved ? '<br><span class="small muted">Already saved: adding it again keeps its notes and offer log and just updates the team and settings.</span>' : ""}</p>
+      <div class="row" style="flex-wrap:wrap;align-items:flex-end">
+        <label class="field">Which team is yours?<select id="s-new-team"><option value="">Pick a team…</option>${N.teams.map(t =>
+          `<option value="${esc(t.username)}" ${t.username === N.saved_username ? "selected" : ""}>${esc(t.username)}${t.team_name ? ` · ${esc(t.team_name)}` : ""}</option>`).join("")}</select></label>
+        <label class="field">Your strategy<select id="s-new-strat">${["auto", "rebuild", "contend"].map(s => `<option>${s}</option>`).join("")}</select></label>
+      </div>
+      <label class="field" style="margin-top:6px">Linked older league IDs (optional)<input id="s-new-linked" placeholder="Only if the league was restarted and Sleeper doesn't link the seasons" style="width:100%"></label>
+      <div class="row" style="margin-top:8px"><button class="primary" id="s-new-add">Add and open</button></div>`;
+    $("#s-new-add").onclick = async () => {
+      const team = $("#s-new-team").value;
+      if (!team) { say("Pick which team is yours first.", "small delta-neg"); return; }
+      const btn = $("#s-new-add");
+      busy(btn, true, "Adding…"); say(SLOW);
+      try {
+        await opened(await api("/api/leagues", { method: "POST", body: { league_id: N.league_id, username: team, my_strategy: $("#s-new-strat").value,
+          linked_league_ids: $("#s-new-linked").value.split(/[\s,]+/).filter(Boolean) } }), `Added ${N.name || "league"}`);
+      } catch (err) { busy(btn, false, "Add and open"); say(err.message, "small delta-neg"); }
+    };
+  };
+  $("#s-lookup").onclick = lookup;
+  $("#s-new-id").onkeydown = e => { if (e.key === "Enter") lookup(); };
+  $("#s-save-league").onclick = async e => {
+    const btn = e.target;
+    const team = $("#s-team").value;
+    if (!team) { say("Pick your team first.", "small delta-neg"); return; }
+    const linked = $("#s-linked").value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    busy(btn, true, "Saving…"); say("Saving…");
+    try {
+      await opened(await api("/api/config", { method: "POST", body: { username: team, my_strategy: $("#s-strat").value, linked_league_ids: linked } }), "Saved");
+    } catch (err) { busy(btn, false, "Save this league"); say(err.message, "small delta-neg"); }
   };
   $("#s-refresh").onclick = async e => {
     e.target.disabled = true; e.target.textContent = "Refreshing…";
@@ -1733,12 +1799,12 @@ function tradeAssetsHTML(x) {
   const asset = a => {
     const p = a.pick;
     const label = p ? `${esc(p.label)}${p.orig ? ` <span class="muted">(${esc(p.orig)}'s)</span>` : ""}${p.became ? `<div class="became">→ ${posBadge(p.became_pos)} ${pName({ id: p.became_id, pos: p.became_pos }, p.became)}</div>` : '<div class="became muted">not used yet</div>'}` : pName(a);
-    return `<tr><td>${posBadge(p ? "PICK" : a.pos)}</td><td>${label}</td><td class="num muted">${fmt(a.then)} →</td><td class="num"><b>${fmt(a.now)}</b></td></tr>`;
+    return `<tr><td>${posBadge(p ? "PICK" : a.pos)}</td><td>${label}</td><td class="num muted">${fmt(a.then)} →</td>${x.peak_gap && a.at_peak != null ? `<td class="num" ${tipAttr(`On ${x.peak_gap.date}, when the trade was most lopsided`)}>${fmt(a.at_peak)} →</td>` : ""}<td class="num"><b>${fmt(a.now)}</b></td></tr>`;
   };
   return `<div class="rec-trade">${x.sides.map(s => `<div><div class="side-h">${esc(s.manager)} got</div>
     <table data-nosort class="small"><tbody>${s.received.map(asset).join("") || '<tr><td class="muted">Nothing</td></tr>'}</tbody></table>
     ${s.faab ? `<div class="small muted">+ $${s.faab} FAAB</div>` : ""}<div class="small muted">${fmt(s.points)} start points from these players</div></div>`).join("")}
-    <div class="small muted rec-gaps">At the time: ${x.then_gap.leader ? `${esc(x.then_gap.leader)} +${fmt(x.then_gap.gap)}` : "even"} · Today: ${x.now_gap.leader ? `${esc(x.now_gap.leader)} +${fmt(x.now_gap.gap)}` : "even"} · <a href="#/history">Trade history</a></div></div>`;
+    <div class="small muted rec-gaps">${x.total_gap ? `Total return: ${x.total_gap.leader ? `${esc(x.total_gap.leader)} +${fmt(x.total_gap.gap)}` : "even"} · ` : ""}At the time: ${x.then_gap.leader ? `${esc(x.then_gap.leader)} +${fmt(x.then_gap.gap)}` : "even"}${x.peak_gap ? ` · Peak (${esc(x.peak_gap.date)}): ${x.peak_gap.leader ? `${esc(x.peak_gap.leader)} +${fmt(x.peak_gap.gap)}` : "even"}` : ""} · Today: ${x.now_gap.leader ? `${esc(x.now_gap.leader)} +${fmt(x.now_gap.gap)}` : "even"} · <a href="#/history">Trade history</a> · <a href="#/tree/${esc(x.id)}">Trade tree</a></div></div>`;
 }
 Object.assign(HELP, {
   titles: "Championships: winners of the final in Sleeper's playoff bracket.",
@@ -1746,7 +1812,7 @@ Object.assign(HELP, {
   allTimeRecord: "Regular-season games only, across every season in the league's history (including linked leagues before a restart).",
   franchisePlayer: "Most fantasy points one player scored in one manager's starting lineup, summed across every season.",
   classChange: "Value now of every player the team drafted in that class vs. their value on draft day, in %. Startup and rookie drafts are ranked separately.",
-  swing: "How far the trade moved: the gap for the side ahead at the time plus the gap for the side ahead today.",
+  swing: "How far the trade moved: the gap for the side ahead at the time plus the total-return gap for the side that ended up winning.",
 });
 
 async function viewRecords() {
@@ -1761,6 +1827,32 @@ async function viewRecords() {
   const pickRow = x => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, signed(x.change), `${esc(x.manager)} · ${esc(x.draft)} ${esc(x.pick)} · ${fmt(x.draft_value)} → ${fmt(x.now_value)}`];
   const wvRow = (x, v) => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, v, `${esc(x.manager)} · ${esc(x.date)} · ${x.type === "claim" ? `claim $${x.bid}` : "free agent"} · ${esc(x.outcome)}`];
   const section = (title, cards) => { const body = cards.join(""); return body ? `<h2 class="sec">${title}</h2><div class="grid g3">${body}</div>` : ""; };
+  // Biggest fleece, by the metric picked in its dropdown (peak gap by default).
+  const FLEECE = {
+    peak: { label: "Biggest peak gap", help: HELP.peakFleece, rows: T.peak,
+      row: x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`, `${esc(x.date)} · peaked ${esc(x.peak_gap.date)} at ${x.pct.toFixed(0)}% of the deal`] },
+    total: { label: "Total return", help: HELP.totalReturn, rows: T.total,
+      row: x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`, `${esc(x.date)} · ${x.pct.toFixed(0)}% of the deal on total return`] },
+    then: { label: "Gap at time of trade", help: HELP.atTime, rows: T.then, row: tradeRow },
+    now: { label: "Gap today", help: HELP.today, rows: T.now,
+      row: x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`, `${esc(x.date)} · ${x.pct.toFixed(0)}% of the deal today`] },
+  };
+  const fleeceCard = m => {
+    const f = FLEECE[m];
+    const html = recordCard("Biggest fleece", f.help, f.rows, f.row, me, tradeAssetsHTML)
+      || `<div class="card record"><div class="k">Biggest fleece</div><p class="muted small">No lopsided trades by this measure.</p></div>`;
+    const pick = `<select id="rec-fleece-metric" class="rec-metric" aria-label="Rank fleeces by">${Object.entries(FLEECE).map(([k, o]) =>
+      `<option value="${k}" ${k === m ? "selected" : ""}>${o.label}</option>`).join("")}</select>`;
+    const i = html.indexOf('<div class="k">'), j = html.indexOf("</div>", i);
+    return html.slice(0, j) + pick + html.slice(j);
+  };
+  const drawFleece = m => {
+    const host = $("#rec-fleece");
+    if (!host) return;
+    host.innerHTML = fleeceCard(m);
+    $("#rec-fleece-metric").onchange = e => { state.fleeceMetric = e.target.value; drawFleece(e.target.value); };
+  };
+  setTimeout(() => drawFleece(state.fleeceMetric || "peak"), 0);
   return `<div class="card"><h1>Record book</h1>
     <p class="muted">All-time records across ${R.seasons.length} season${R.seasons.length === 1 ? "" : "s"} (${[...R.seasons].sort().join(", ")}) and ${fmt(R.n_games)} games.
       Each team is credited to whoever managed it that season. Your entries are highlighted.
@@ -1791,10 +1883,9 @@ async function viewRecords() {
     recordCard("Franchise player", HELP.franchisePlayer, P.franchise, x => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, fmt(x.points), `for ${esc(x.manager)} · ${x.starts} starts`], me),
   ])}
   ${section("Trades", [
-    recordCard("Biggest fleece (today)", HELP.today, T.now, tradeRow, me, tradeAssetsHTML),
-    recordCard("Biggest fleece (at the time)", HELP.atTime, T.then, tradeRow, me, tradeAssetsHTML),
+    `<div id="rec-fleece" style="display:contents">${fleeceCard(state.fleeceMetric || "peak")}</div>`,
     recordCard("Biggest reversal", HELP.swing, T.flips, x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, fmt(x.swing),
-      `${esc(x.date)} · ${esc(x.then_leader)} was ahead at the time; ${esc(x.winner)} leads by ${fmt(x.gap)} today`], me, tradeAssetsHTML),
+      `${esc(x.date)} · ${esc(x.then_leader)} was ahead at the time; ${esc(x.winner)} won on total return by ${fmt(x.gap)}`], me, tradeAssetsHTML),
   ])}
   ${section("Drafts", [
     recordCard("Best rookie draft class", HELP.classChange, D.best_rookie, classRow, me),
@@ -2049,6 +2140,7 @@ async function viewPlayer(pid) {
     ${a.notes && a.notes.length ? `<ul class="notes">${a.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
   </div>
   <div class="card" id="pl-stats"><h2>Season stats</h2><p class="muted">Loading…</p></div>
+  <div class="card" id="pl-moves"><h2>History in this league</h2><p class="muted">Loading…</p></div>
   <div class="grid g2">
     <div class="card"><h2>Value history</h2><div id="pl-line"></div>
       <p class="muted small">Weekly DynastyProcess values on the app's scale, so they can differ a little from the blended value above.</p></div>
@@ -2078,11 +2170,52 @@ function drawPlayer(P) {
   drawLine(); drawCurve();
   onResize(drawLine, drawCurve);
   loadPlayerStats(P.player.id);
+  loadPlayerHistory(P.player.id);
 }
 Object.assign(HELP, {
   posRank: "Rank at his position in fantasy points, scored with your league's settings. Per game only counts players who played at least half the weeks.",
   weekRank: "His finish at his position that week, in your league's scoring. Top 12 is a starter-level week in a 12-team league.",
 });
+// His path through the league: every draft, trade, claim, pickup and drop, oldest first.
+const MOVE = { drafted: ["Drafted", "res-even"], traded: ["Traded", "acc-Possible"], claimed: ["Claimed", "acc-Likely"],
+  added: ["Picked up", "acc-Likely"], dropped: ["Dropped", "acc-Unlikely"], commissioner: ["Commissioner", "res-even"] };
+async function loadPlayerHistory(pid) {
+  let J;
+  try { J = await api(`/api/player/${encodeURIComponent(pid)}/history`); }
+  catch (e) { const h = $("#pl-moves"); if (h) h.innerHTML = `<h2>History in this league</h2><div class="warnbox">${esc(e.message)}</div>`; return; }
+  const host = $("#pl-moves");
+  if (!host) return;
+  const who = n => `<b>${esc(n || "Unowned team")}</b>`;
+  const assets = xs => xs.map(x => x.kind === "player" ? `${posBadge(x.pos)} ${pName(x)}` : esc(x.name)).join(", ");
+  const withFaab = (xs, faab) => [assets(xs), faab ? `$${faab} FAAB` : ""].filter(Boolean).join(", ");
+  const line = m => {
+    const when = `${esc(m.date)}${m.week ? ` · ${m.season} wk ${m.week}` : ` · ${m.season}`}`;
+    let what = "", more = "";
+    if (m.kind === "drafted") what = `by ${who(m.to)} · ${esc(m.draft)}, round ${m.round}, pick ${m.pick_no}`;
+    else if (m.kind === "traded") {
+      what = `${who(m.from)} → ${who(m.to)}`;
+      const came = withFaab(m.came_with, m.faab_to), back = withFaab(m.sent_back, m.faab_back);
+      more = (came ? `<div class="small">Also to ${esc(m.to)}: ${came}</div>` : "") + (back ? `<div class="small">${esc(m.from)} got: ${back}</div>` : "");
+    }
+    else if (m.kind === "claimed") what = `by ${who(m.to)}${m.bid != null ? ` for $${m.bid}` : ""}${m.dropping ? ` <span class="muted">(dropped ${esc(m.dropping)})</span>` : ""}`;
+    else if (m.kind === "added") what = `by ${who(m.to)} as a free agent${m.dropping ? ` <span class="muted">(dropped ${esc(m.dropping)})</span>` : ""}`;
+    else if (m.kind === "dropped") what = `by ${who(m.from)}${m.for_player ? ` <span class="muted">(to add ${esc(m.for_player)})</span>` : ""}`;
+    else what = `to ${who(m.to)}`;
+    const mine = J.me && (m.to_uid === J.me || m.from_uid === J.me);
+    const [label, cls] = MOVE[m.kind] || [m.kind, "res-even"];
+    return `<li class="${mine ? "mine" : ""}"><div class="row spread" style="gap:8px;align-items:flex-start">
+        <div><span class="badge ${cls}">${label}</span> ${what}${more}</div>
+        <div class="num small" style="white-space:nowrap">${m.value != null ? `${fmt(m.value)}<div class="muted">value then</div>` : ""}</div></div>
+      <div class="muted small">${when}</div></li>`;
+  };
+  const path = J.managers.length ? ` · ${J.managers.length === 1 ? "one manager" : `${J.managers.length} managers`}: ${J.managers.map(esc).join(" → ")}` : "";
+  host.innerHTML = `<h2>${hint("History in this league", HELP.playerMoves)}</h2>
+    ${J.moves.length ? `<p class="muted small">${J.moves.length} move${J.moves.length === 1 ? "" : "s"}${path}</p>
+      <ol class="journey">${J.moves.map(line).join("")}
+        <li class="journey-now"><span class="badge ${J.now ? "acc-Likely" : "res-even"}">Now</span> ${J.now ? `on <a href="#/team/${J.now_roster}">${esc(J.now)}</a>` : "free agent"}</li></ol>`
+      : `<p class="muted">No moves in this league's history${J.now ? `. He's been on ${esc(J.now)}'s roster since before it starts` : ""}.</p>`}`;
+}
+HELP.playerMoves = "Every move he's made in this league, across every season (and linked older leagues): drafted, traded (with the rest of the deal), claimed off waivers, picked up as a free agent, dropped. Managers are whoever ran each team at the time. Value then is his weekly DynastyProcess value that day, on the app's scale. Your moves are highlighted.";
 const GAME_STATUS = { bye: "Bye", out: "Didn't play", no_team: "No team" };
 async function loadPlayerStats(pid) {
   let S;
@@ -3055,6 +3188,214 @@ function wirePropose(plan) {
   loadPropose(plan);
 }
 
+// ---------------------------------------------------------------- offer log
+// Offers Sleeper doesn't show (turned down, countered, pending), logged by hand. Valued on
+// the date you give; they feed the partner's trade profile and calculator read.
+const OUTCOME_LIST = [["declined", "Declined"], ["countered", "Countered"], ["pending", "Pending"], ["withdrawn", "Withdrawn"], ["accepted", "Accepted"]];
+HELP.offerLog = "Sleeper's API only shows completed trades, so turned-down, countered and pending offers are invisible to the trade profiles. Each logged offer is valued on its date: today's consensus value, moved by how much that player or pick's value changed since then in DynastyProcess's weekly history. An offer they sent you counts toward their habits (positions, picks, age, consolidation, value edge) at half the weight of a completed trade, and toward which calculator they trust. An offer of yours they turned down or countered sets a floor: they wanted more than it gave them, which raises the bar in their acceptance odds. Accepted offers are skipped (the trade is already in Sleeper's history), and so are your own pending or withdrawn offers.";
+const COUNTS_LABEL = {
+  offer: "Counts toward their profile (half a trade) and their calculator read.",
+  floor: "Sets a floor: they wanted more than this gave them.",
+};
+const localToday = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+
+function offerFormHTML() {
+  return `<div class="card" id="offer-form" hidden><h2>${hint("Log this as an offer", HELP.offerLog)}</h2>
+    <p class="muted small">For offers Sleeper doesn't show you: ones turned down, countered or still pending. It's valued on the date below and feeds this manager's trade profile.</p>
+    <div class="row" style="gap:12px;flex-wrap:wrap">
+      <label class="field">Date <input type="date" id="of-date" value="${localToday()}" max="${localToday()}"></label>
+      <label class="field">Who sent it <select id="of-by"><option value="them">They sent it to me</option><option value="me">I sent it to them</option></select></label>
+      <label class="field">Outcome <select id="of-outcome">${OUTCOME_LIST.map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></label>
+      <label class="field" style="flex:1;min-width:200px">Note <input id="of-note" placeholder="Optional, e.g. what they said"></label>
+    </div>
+    <div class="row" style="margin-top:8px"><button class="primary" id="of-save">Save offer</button><button id="of-cancel">Cancel</button><span class="muted small" id="of-msg"></span></div></div>`;
+}
+
+function wireOfferForm(tr) {
+  const btn = $("#offer-log"), form = $("#offer-form");
+  if (!btn || !form) return;
+  btn.onclick = () => { form.hidden = false; form.scrollIntoView({ behavior: "smooth", block: "nearest" }); };
+  $("#of-cancel").onclick = () => { form.hidden = true; };
+  $("#of-save").onclick = async () => {
+    const b = $("#of-save");
+    b.disabled = true;
+    $("#of-msg").textContent = "Saving and updating their profile…";
+    try {
+      await api("/api/offers", { method: "POST", body: { b_rid: tr.b, a_gives: tr.aGives, b_gives: tr.bGives, date: $("#of-date").value,
+        sent_by: $("#of-by").value, outcome: $("#of-outcome").value, note: $("#of-note").value } });
+      invalidate();
+      toast("Offer logged. Their profile is updated.");
+      route();
+    } catch (e) { $("#of-msg").textContent = e.message; b.disabled = false; }
+  };
+}
+
+const offerSide = (xs, est) => xs.map(a => `<div>${a.kind === "player" ? posBadge(a.pos) + " " : ""}${pName(a)}
+  <span class="muted small">${a.estimated ? "≈" : ""}${fmt(a.then)}${Math.round(a.then) !== Math.round(a.now) ? ` → ${fmt(a.now)}` : ""}</span></div>`).join("");
+
+// Log a past offer: any player or pick in the league, wherever it is now (a pick they've
+// since traded away, a player you've since moved), so old offers can be logged as they were.
+function pastOfferCard(ov, open) {
+  const teams = ov.teams.filter(t => t.roster_id !== ov.me);
+  const side = (key, label) => `<div><h3>${label}</h3>
+    <input class="filter" data-po-search="${key}" placeholder="Search players or picks, e.g. Pickens or 2027 2nd Nate" style="width:100%" autocomplete="off">
+    <div class="po-results" data-po-results="${key}"></div><div class="po-chosen" data-po-chosen="${key}"><p class="muted small">Nothing yet.</p></div></div>`;
+  return `<details class="card" id="past-offer" ${open ? "open" : ""}><summary><h2 style="display:inline">${hint("Log a past offer", HELP.offerLog)}</h2></summary>
+    <p class="muted small">For offers you can't rebuild in Evaluate because something has moved since: search any player or pick in the league, including picks since traded or used. It's valued on the date you set.</p>
+    <div class="row" style="gap:12px;flex-wrap:wrap;margin-bottom:10px">
+      <label class="field">With <select id="po-team">${teams.map(t => `<option value="${t.roster_id}">${esc(t.manager)}</option>`).join("")}</select></label>
+      <label class="field">Date <input type="date" id="po-date" value="${localToday()}" max="${localToday()}"></label>
+      <label class="field">Who sent it <select id="po-by"><option value="them">They sent it to me</option><option value="me">I sent it to them</option></select></label>
+      <label class="field">Outcome <select id="po-outcome">${OUTCOME_LIST.map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></label>
+      <label class="field" style="flex:1;min-width:200px">Note <input id="po-note" placeholder="Optional"></label>
+    </div>
+    <div class="grid g2">${side("give", "You give")}${side("get", "You get")}</div>
+    <div class="row" style="margin-top:10px"><button class="primary" id="po-save">Save offer</button><span class="muted small" id="po-msg"></span></div></details>`;
+}
+
+async function wirePastOffer() {
+  if (!$("#past-offer")) return;
+  let C;
+  try { C = await cachedApi("offer-assets", "/api/offers/assets"); }
+  catch (e) { $("#po-msg").textContent = e.message; return; }
+  const all = [...C.players, ...C.picks].map(a => ({ ...a, key: `${a.name} ${a.pos} ${a.team || ""} ${a.on || ""}`.toLowerCase() }));
+  const chosen = { give: [], get: [] };
+  const label = a => `${a.kind === "player" ? posBadge(a.pos) + " " : ""}${esc(a.name)} <span class="muted small">${a.value ? fmt(a.value) + " · " : ""}${a.on ? (a.kind === "pick" && a.on.startsWith("used") ? esc(a.on) : `on ${esc(a.on)}`) : a.kind === "player" ? "free agent" : ""}</span>`;
+  const drawChosen = k => {
+    $(`[data-po-chosen="${k}"]`).innerHTML = chosen[k].length ? chosen[k].map((a, i) =>
+      `<div class="row" style="gap:6px;margin:3px 0"><span style="flex:1">${label(a)}</span><button class="small" data-po-drop="${k}:${i}" aria-label="Remove ${esc(a.name)}">✕</button></div>`).join("")
+      : '<p class="muted small">Nothing yet.</p>';
+    $$(`[data-po-drop^="${k}:"]`).forEach(b => b.onclick = () => { chosen[k].splice(+b.dataset.poDrop.split(":")[1], 1); drawChosen(k); });
+  };
+  $$("[data-po-search]").forEach(inp => {
+    const k = inp.dataset.poSearch, host = $(`[data-po-results="${k}"]`);
+    inp.oninput = () => {
+      const words = inp.value.toLowerCase().split(/\s+/).filter(Boolean);
+      if (!words.length) { host.innerHTML = ""; return; }
+      const taken = new Set([...chosen.give, ...chosen.get].map(a => a.kind + a.id));
+      const hits = all.filter(a => !taken.has(a.kind + a.id) && words.every(w => a.key.includes(w))).slice(0, 8);
+      host.innerHTML = hits.length ? hits.map((a, i) => `<button class="asset po-hit" data-po-hit="${i}" style="display:block;width:100%;text-align:left">${label(a)}</button>`).join("")
+        : '<p class="muted small">No match.</p>';
+      $$(`[data-po-results="${k}"] [data-po-hit]`).forEach(b => b.onclick = () => {
+        chosen[k].push(hits[+b.dataset.poHit]);
+        inp.value = ""; host.innerHTML = "";
+        drawChosen(k);
+        inp.focus();
+      });
+    };
+  });
+  $("#po-save").onclick = async () => {
+    if (!chosen.give.length || !chosen.get.length) { $("#po-msg").textContent = "Add at least one asset to each side."; return; }
+    const b = $("#po-save");
+    b.disabled = true;
+    $("#po-msg").textContent = "Saving and updating their profile…";
+    try {
+      await api("/api/offers", { method: "POST", body: { b_rid: +$("#po-team").value, date: $("#po-date").value, sent_by: $("#po-by").value,
+        outcome: $("#po-outcome").value, note: $("#po-note").value,
+        a_gives: chosen.give.map(a => ({ kind: a.kind, id: a.id })), b_gives: chosen.get.map(a => ({ kind: a.kind, id: a.id })) } });
+      invalidate();
+      toast("Offer logged. Their profile is updated.");
+      route();
+    } catch (e) { $("#po-msg").textContent = e.message; b.disabled = false; }
+  };
+}
+
+async function viewOffers() {
+  const ov = await overview();
+  const R = await api("/api/offers");
+  setTimeout(() => wireOffers(R), 0);
+  const head = `<div class="card"><h1>${hint("Offer log", HELP.offerLog)}</h1>
+    <p class="muted">Offers Sleeper doesn't show: ones turned down, countered or still pending. Each is valued on its date and feeds that manager's trade profile, so their scouting card and acceptance odds learn from it.
+      Log one below, or build it in <a href="#/trade">Evaluate</a> with you as Team A and click <b>Log as an offer</b>.</p></div>` + pastOfferCard(ov, !R.offers.length);
+  if (!R.offers.length) return head;
+  const byMgr = {};
+  for (const o of R.offers) (byMgr[o.manager] ||= []).push(o);
+  return head + `<div class="card"><div class="scroll"><table data-nosort>
+    <thead><tr><th>Date</th><th>With</th><th>Sent by</th><th>You give</th><th>You get</th><th class="num">${hint("Market for you", "Consolidation-adjusted, on the offer's date, then today.")}</th><th>Outcome</th><th></th></tr></thead>
+    <tbody>${R.offers.map((o, i) => `<tr>
+      <td class="small">${esc(o.date)}</td>
+      <td>${o.roster_id_now != null ? `<a href="#/team/${o.roster_id_now}">${esc(o.manager)}</a>` : esc(o.manager)}</td>
+      <td class="small">${o.sent_by === "them" ? "They did" : "You did"}</td>
+      <td class="small">${offerSide(o.give)}</td><td class="small">${offerSide(o.get)}</td>
+      <td class="num"><span class="${signCls(o.then.pct)}">${pct(o.then.pct, 0)}</span>${Math.round(o.then.pct) !== Math.round(o.now.pct) ? `<div class="muted small">now ${pct(o.now.pct, 0)}</div>` : ""}</td>
+      <td><select data-of-outcome="${o.id}" aria-label="Outcome">${OUTCOME_LIST.map(([k, l]) => `<option value="${k}" ${k === o.outcome ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <div class="muted small">${o.counts ? COUNTS_LABEL[o.counts] : o.outcome === "accepted" ? "Not used: the trade is in Sleeper's history." : "Not used for their profile."}</div>
+        ${o.note ? `<div class="small"><i>${esc(o.note)}</i></div>` : ""}</td>
+      <td class="small"><button data-of-open="${i}">Open in evaluator</button> <button data-of-del="${o.id}">Delete</button></td></tr>`).join("")}</tbody></table></div>
+    ${R.offers.some(o => o.estimated) ? `<p class="muted small">≈ no value history on that date (e.g. a rookie not listed yet): today's value is used.</p>` : ""}
+    <p class="muted small">Values: the offer's date → today. Picks and players that have since moved or been drafted are still valued as they were offered.</p></div>`;
+}
+
+function wireOffers(R) {
+  wirePastOffer();
+  const refresh = msg => { invalidate(); toast(msg); route(); };
+  $$("[data-of-outcome]").forEach(s => s.onchange = async () => {
+    try { await api(`/api/offers/${s.dataset.ofOutcome}`, { method: "PATCH", body: { outcome: s.value } }); refresh("Outcome updated"); }
+    catch (e) { toast(e.message); }
+  });
+  $$("[data-of-del]").forEach(b => b.onclick = async () => {
+    if (!confirm("Delete this offer from your log?")) return;
+    try { await api(`/api/offers/${b.dataset.ofDel}`, { method: "DELETE" }); refresh("Offer deleted"); }
+    catch (e) { toast(e.message); }
+  });
+  $$("[data-of-open]").forEach(b => b.onclick = () => {
+    const o = R.offers[+b.dataset.ofOpen];
+    if (o.roster_id_now == null) return toast("That manager isn't in the league anymore.");
+    openInEvaluator({ b: o.roster_id_now, aGives: o.my_gives, bGives: o.my_gets });
+  });
+}
+
+// ---------------------------------------------------------------- trade tree
+// Where each side's return went next, and next, until today: boxes of what a team held,
+// joined by the later trades they went out in.
+HELP.tradeTree = "Start from what each side got. Every later trade that sent some of it away is a branch: its date, who it was with, and anything else the team added. The box after it is what came back, and so on. Picks continue as the player drafted with them. Each branch ends with what the team still holds (today's value), or a player who was dropped or left the league. When assets from two branches went out in the same trade, it's drawn once, under the first, and the other says it joined that deal. Values: at the time of each trade, and today. Points: what each scored in that team's starting lineup while they had him.";
+const ttDate = d => new Date(d + "T00:00").toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+function ttAsset(a) {
+  const p = a.pick, r = a.ret || {};
+  const name = p ? `${esc(p.label)}${p.orig ? ` <span class="muted">(${esc(p.orig)}'s)</span>` : ""}${p.became ? `<div class="tt-became">→ ${posBadge(p.became_pos)} ${pName({ id: p.became_id, pos: p.became_pos }, p.became)}</div>` : ""}`
+    : `${posBadge(a.pos)} ${pName(a)}`;
+  const fate = a.went
+    ? (a.home ? `<span class="tt-fate traded">traded ${ttDate(a.went_date)} →</span>`
+      : a.joined ? `<span class="tt-fate joined">↗ traded ${ttDate(a.went_date)} with ${esc(a.with)} (another branch)</span>`
+      : `<span class="tt-fate joined">traded ${ttDate(a.went_date)} with ${esc(a.with)} ↑</span>`)
+    : r.status === "held" ? `<span class="tt-fate held">still held · ${fmt(r.terminal)}</span>`
+    : r.status === "dropped" ? `<span class="tt-fate gone">dropped ${esc(r.exit || "")}</span>`
+    : `<span class="tt-fate gone">${esc(r.status || "")}</span>`;
+  return `<div class="tt-name">${name}</div>
+    <div class="tt-meta"><span class="muted">${fmt(a.then)} then</span>${a.points ? ` · ${fmt(a.points)} pts` : ""} · ${fate}</div>`;
+}
+// One haul: a card per asset; each later trade hangs off the card of the asset that went in it.
+function ttNode(h, label) {
+  const byId = Object.fromEntries(h.deals.map(d => [d.id, d]));
+  return `<div class="tt-group">${label ? `<div class="tt-glabel">${label}</div>` : ""}
+    ${h.assets.map(a => {
+      const d = a.went && a.home ? byId[a.went] : null;
+      return `<div class="tt-row"><div class="tt-cell${d ? " out" : ""}">${ttAsset(a)}</div>${d ? `<div class="tt-branch">
+        <div class="tt-deal"><div><b>${ttDate(d.date)}</b></div><div class="small">traded to ${d.partners.map(esc).join(", ")}</div>
+          ${d.used.length > 1 ? `<div class="small">sent ${d.used.map(esc).join(" + ")}</div>` : ""}
+          ${d.added.length ? `<div class="small muted">+ added ${d.added.map(x => esc(x.name)).join(", ")}</div>` : ""}</div>
+        ${ttNode(d.got, `Got from ${d.partners.map(esc).join(", ")}`)}</div>` : ""}</div>`;
+    }).join("") || '<span class="muted small">Nothing</span>'}</div>`;
+}
+async function viewTree(tid) {
+  const T = await api(`/api/trade-tree/${encodeURIComponent(tid)}`);
+  const side = s => {
+    const S = s.summary;
+    return `<div class="card${s.user_id === T.me ? " me-card" : ""}"><div class="row spread"><h2>${esc(s.manager)}'s side</h2></div>
+      <div class="tiles" style="margin:6px 0 10px">
+        <div class="tile"><div class="k">Still held today</div><div class="v">${fmt(S.held_value)}</div><div class="d muted">${S.held.length} asset${S.held.length === 1 ? "" : "s"}${S.held.length ? `: ${S.held.slice(0, 4).map(a => esc(a.pick && a.pick.became ? a.pick.became : a.name)).join(", ")}${S.held.length > 4 ? "…" : ""}` : ""}</div></div>
+        <div class="tile"><div class="k">Points along the way</div><div class="v">${fmt(S.points)}</div><div class="d muted">in their starting lineup</div></div>
+        <div class="tile"><div class="k">Gone</div><div class="v">${S.gone}</div><div class="d muted">dropped or out of the league</div></div>
+      </div>
+      <div class="tt-scroll">${ttNode(s.tree, `${esc(s.manager)} got`)}</div></div>`;
+  };
+  return `<div class="card"><div class="row spread"><div><h1>${hint("Trade tree", HELP.tradeTree)}</h1>
+      <p class="muted">The ${ttDate(T.date)} trade between ${T.sides.map(s => `<b>${esc(s.manager)}</b>`).join(" and ")}, and where everything went from there.
+        ${T.undone ? ` <span class="badge res-even">Undone</span> It was reversed on ${esc(T.undone)}.` : ""}</p></div>
+      <a href="#/history">← Trade history</a></div></div>
+    ${T.sides.map(side).join("")}`;
+}
+
 // ---------------------------------------------------------------- season wrapped
 // A season's story: a full-screen recap that reveals one stat at a time, then a dashboard to explore.
 Object.assign(HELP, {
@@ -3064,7 +3405,7 @@ Object.assign(HELP, {
   benchPts: "Points left on the bench over the season: best possible lineup minus the one you started, summed over the weeks.",
   lineupLosses: "Losses your best possible lineup that week would have won.",
   pickupPts: "Points he scored in that manager's starting lineup for the rest of the season after the pickup.",
-  fleece: "Trades graded by today's values, so a fleece can still change.",
+  fleece: "Trades graded by total return: points scored plus value kept or cashed out, so a fleece can still change.",
   maxPf: "Max points for: what the team would have scored starting its best possible lineup every regular-season week (Sleeper's number). The league uses it to set the draft order.",
   butterfly: "For every game, the smallest one-for-one lineup swap (a bench player for a starter he could have replaced) that flips the result. The season is then replayed with that one change: the standings, the seeds, and the league's real playoff bracket using every team's actual weekly scores. Only swaps that change the champion are shown, mistakes first, then the smallest swing. Teams out of the bracket still set lineups for consolation games, so their real scores those weeks are used.",
 });
@@ -3281,7 +3622,7 @@ function wrappedSlides(W) {
   if (K.best[0]) { const b = K.best[0]; add({ fx: "sparkle", shine: true, theme: ["#1e0b3b", "#6d28d9"], kicker: "The pickup of the year", big: esc(b.name), text: true, sub: `${num1(b.points)} points for ${esc(b.manager)}`, extra: `${b.bid ? `Cost: $${b.bid}.` : "Cost: nothing. Free agent."} ${b.week ? `Picked up in week ${b.week}.` : "Picked up in the offseason."}` }); }
   if (T.list.length) add({ fx: "ticker", kicker: "Deals were made", count: { to: T.list.length, f: v => fmt(v) }, sub: T.list.length === 1 ? "trade" : "trades", extra: T.most_active ? (T.most_active.tied > 1 ? `${T.most_active.tied} managers tied for the most, with ${T.most_active.n} each.` : `${esc(T.most_active.manager)} was the busiest dealer, with ${T.most_active.n}.`) : "" });
   if (T.fleece) { const f = T.fleece; add({ fx: "sheep", theme: ["#0c2a3a", "#0e7490"], kicker: "The fleece of the year", big: esc(f.winner), text: true, sub: `won the deal by ${fmt(f.gap)} in value (${num1(f.pct)}%)`, ms: 8000,
-    extra: f.sides.map(s => `<div class="wr-side"><b>${esc(s.manager)}</b> got ${s.received.map(a => esc(a.name)).join(", ") || "nothing"}</div>`).join("") + '<div class="wr-note">By today\'s values</div>' }); }
+    extra: f.sides.map(s => `<div class="wr-side"><b>${esc(s.manager)}</b> got ${s.received.map(a => esc(a.name)).join(", ") || "nothing"}</div>`).join("") + '<div class="wr-note">By total return: points scored plus value kept or cashed out</div>' }); }
   if (D && D.first) add({ fx: "flash", theme: ["#0b0b12", "#3f3f46"], kicker: esc(D.label), big: esc(D.first.name), text: true, sub: `went first overall, to ${esc(D.first.manager)}`,
     extra: [D.steals[0] && D.steals[0].change > 0 ? `Steal: ${esc(D.steals[0].name)} at #${D.steals[0].pick_no}, up ${fmt(D.steals[0].change)}.` : "",
       D.busts[0] && D.busts[0].change < 0 ? `Ouch: ${esc(D.busts[0].name)} at #${D.busts[0].pick_no}, down ${fmt(-D.busts[0].change)}.` : ""].filter(Boolean).join("<br>") });
@@ -3413,7 +3754,7 @@ const ICONS = {
 const SECTIONS = [
   { id: "home", label: "Home", pages: [["#/", "Dashboard"], ["#/matchup", "Matchup"], ["#/lineup", "Lineup"], ["#/calendar", "Calendar"], ["#/offseason", "Offseason"], ["#/track", "Track record"]] },
   { id: "league", label: "League", pages: [["#/rankings", "Rankings"], ["#/season", "Playoff odds"], ["#/future", "Timeline"], ["#/team", "Teams"], ["#/recap", "Weekly recap"], ["#/wrapped", "Wrapped"], ["#/records", "Record book"]] },
-  { id: "trades", label: "Trades", pages: [["#/partners", "Find trades"], ["#/trade", "Evaluate"], ["#/plan", "Plan"], ["#/deadline", "Deadline"], ["#/secondhalf", "Second half"], ["#/prices", "League prices"], ["#/history", "Trade history"]] },
+  { id: "trades", label: "Trades", pages: [["#/partners", "Find trades"], ["#/trade", "Evaluate"], ["#/plan", "Plan"], ["#/offers", "Offer log"], ["#/deadline", "Deadline"], ["#/secondhalf", "Second half"], ["#/prices", "League prices"], ["#/history", "Trade history"]] },
   { id: "players", label: "Players", pages: [["#/players", "Rostered"], ["#/breakouts", "Breakouts"], ["#/buylow", "Buy low"], ["#/pickups", "Free agents"], ["#/waivers", "Pickup history"]] },
   { id: "draft", label: "Draft", pages: [["#/draftday", "Draft day"], ["#/draftprep", "Upcoming draft"], ["#/hitrates", "Hit rates"], ["#/roster", "Roster room"], ["#/drafts", "Past drafts"]] },
 ];
@@ -3800,6 +4141,8 @@ const ROUTES = [
   [/^#\/track$/, viewTrack], [/^#\/draftday(\/replay)?(?:\/(\d+))?$/, viewDraftDay], [/^#\/offseason$/, viewOffseason],
   [/^#\/matchup(?:\/(\d+))?(?:\/(\d+))?$/, viewMatchup],
   [/^#\/wrapped(?:\/(\d+))?$/, viewWrapped],
+  [/^#\/offers$/, viewOffers],
+  [/^#\/tree\/([\w-]+)$/, viewTree],
   [/^#\/settings$/, viewSettings],
 ];
 async function route() {

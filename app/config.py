@@ -59,6 +59,26 @@ def merged(updates: dict) -> dict:
     return cfg
 
 
+def profile_settings(league_id: str) -> dict:
+    """A saved league's own settings, ready to merge into the config when switching to it."""
+    prof = load()["profiles"].get(str(league_id))
+    if prof is None:
+        raise KeyError(league_id)
+    return {"league_id": str(league_id), **{k: prof[k] for k in PROFILE_KEYS if k in prof}}
+
+
+def remove_profile(league_id: str) -> dict:
+    """Forget a saved league (not the open one). Its notes and offer log stay in
+    data/leagues/<id>, so adding it again brings them back."""
+    cfg = load()
+    if str(league_id) == str(cfg["league_id"]):
+        raise ValueError("That's the league you have open; switch to another one first.")
+    if cfg["profiles"].pop(str(league_id), None) is None:
+        raise KeyError(league_id)
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
+
+
 def save(updates: dict) -> dict:
     cfg = merged(updates)
     prof = cfg["profiles"].setdefault(str(cfg["league_id"]), {})

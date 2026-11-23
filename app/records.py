@@ -147,6 +147,7 @@ def analyze(lg) -> dict:
 
     # ---- trades
     R = retro.analyze(lg)
+    R = {**R, "trades": [t for t in R["trades"] if not t["undone"]]}  # reversed trades aren't records
 
     def trade_row(t, moment):
         m = t[moment]
@@ -154,17 +155,20 @@ def analyze(lg) -> dict:
         win_side = next((s for s in t["sides"] if s["manager"] == m["leader"]), None)
         return {"id": t["id"], "date": t["date"], "season": t["season"], "week": t["week"],
                 "winner": m["leader"], "loser": loser, "gap": m["gap"], "pct": m["pct"],
-                "then_gap": t["then"], "now_gap": t["now"],
+                "then_gap": t["then"], "peak_gap": t["peak"], "now_gap": t["now"], "total_gap": t["total"],
                 # Winner's side first, so the expanded view reads "winner got / loser got".
-                "sides": [{"manager": s["manager"], "received": s["received"], "faab": s["faab"], "points": s["points"]}
+                "sides": [{"manager": s["manager"], "received": s["received"], "faab": s["faab"], "points": s["points"], "ret": s["ret"]}
                           for s in sorted(t["sides"], key=lambda s: s is not win_side)]}
+    # The biggest fleece is judged at its peak: the most lopsided the trade has ever looked.
+    fleece_peak = [trade_row(t, "peak") for t in sorted((t for t in R["trades"] if t["peak"]["leader"]), key=lambda t: -t["peak"]["gap"])[:TOP]]
+    fleece_total = [trade_row(t, "total") for t in sorted((t for t in R["trades"] if t["total"]["leader"]), key=lambda t: -t["total"]["gap"])[:TOP]]
     fleece_now = [trade_row(t, "now") for t in sorted((t for t in R["trades"] if t["now"]["leader"]), key=lambda t: -t["now"]["gap"])[:TOP]]
     fleece_then = [trade_row(t, "then") for t in sorted((t for t in R["trades"] if t["then"]["leader"]), key=lambda t: -t["then"]["gap"])[:TOP]]
     flips = []
     for t in R["trades"]:
-        if t["then"]["leader"] and t["now"]["leader"] and t["then"]["leader"] != t["now"]["leader"]:
-            row = trade_row(t, "now")
-            row["swing"] = t["then"]["gap"] + t["now"]["gap"]
+        if t["then"]["leader"] and t["total"]["leader"] and t["then"]["leader"] != t["total"]["leader"]:
+            row = trade_row(t, "total")
+            row["swing"] = t["then"]["gap"] + t["total"]["gap"]
             row["then_leader"] = t["then"]["leader"]
             flips.append(row)
     flips = sorted(flips, key=lambda r: -r["swing"])[:TOP]
@@ -211,7 +215,7 @@ def analyze(lg) -> dict:
         "games": {"high": high, "low": low, "blowouts": blowouts, "close": close},
         "season_records": {"points": most_pf, "record": best_rec},
         "players": {"games": best_games, "franchise": franchise},
-        "trades": {"now": fleece_now, "then": fleece_then, "flips": flips},
+        "trades": {"peak": fleece_peak, "total": fleece_total, "now": fleece_now, "then": fleece_then, "flips": flips},
         "drafts": {"best_rookie": ranked("rookie", 1), "worst_rookie": ranked("rookie", -1),
                    "best_startup": ranked("startup", 1), "worst_startup": ranked("startup", -1), "steals": [pick_row(p) for p in steals],
                    "busts": [pick_row(p) for p in busts]},
