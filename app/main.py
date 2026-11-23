@@ -8,6 +8,7 @@ import time
 
 import segno
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -20,6 +21,7 @@ from .league import League
 from .values import SOURCE_LABELS
 
 app = FastAPI(title="Front Office")
+app.add_middleware(GZipMiddleware, minimum_size=1000)  # JSON shrinks ~10x: much faster pages on phones
 _lock = threading.Lock()
 _state: dict = {"league": None, "built": 0.0}
 _STARTED = time.time()  # when this server process started, to spot server code changed since
@@ -701,7 +703,7 @@ def _server_code_changed() -> bool:
 
 def _ui_version() -> int:
     """Changes whenever the page's code changes, so an open tab can tell it's running an old copy."""
-    return int(max((ROOT / "static" / f).stat().st_mtime for f in ("index.html", "app.js", "styles.css")))
+    return int(max((ROOT / "static" / f).stat().st_mtime for f in ("index.html", "app.js", "shell.js", "charts.js", "styles.css")))
 
 
 def _lan_ip() -> str | None:

@@ -98,7 +98,7 @@ const NEED_HELP = {
 
 const HELP = {
   contend: "0–100. Blends starting-lineup strength (win-now values), record and points scored (record counts more as the season goes on), plus trade behavior. 60+ = contender, 40 or less = rebuilder.",
-  window: "Each team's competitive window, based on its contend score. Hover a badge for details. You can override any team's window on its Teams page.",
+  window: "Each team's competitive window, based on its contend score. Hover a badge for details. You can override any team's window on its manager page (League › Managers).",
   winnow: "Where your best possible starting lineup ranks by win-now (redraft) value. 1 = strongest lineup in the league.",
   winnowTotal: "Total win-now (redraft) value of the team's best possible starting lineup. Higher = stronger this season.",
   dynasty: "Where the total dynasty value of your rostered players ranks (draft picks not included). 1 = most valuable roster.",
@@ -136,7 +136,7 @@ const HELP = {
 };
 
 // ---------------------------------------------------------------- components
-const windowBadge = (w, src) => `<span class="badge w-${w}" ${tipAttr(WINDOW_HELP[w] + (src === "you" ? " ✎ = set by you, not auto-detected." : " Auto-detected; change it on the team's page."))}>${WINDOW_LABEL[w] || w}${src === "you" ? " ✎" : ""}</span>`;
+const windowBadge = (w, src) => `<span class="badge w-${w}" ${tipAttr(WINDOW_HELP[w] + (src === "you" ? " ✎ = set by you, not auto-detected." : " Auto-detected; change it on the manager's page."))}>${WINDOW_LABEL[w] || w}${src === "you" ? " ✎" : ""}</span>`;
 const posBadge = p => `<span class="pos pos-${esc(p)}">${esc(p)}</span>`;
 const tags = ts => (ts || []).map(t => `<span class="badge tag" ${tipAttr(tagHelp(t))}>${esc(t)}</span>`).join("");
 const accBadge = s => `<span class="badge acc-${s.acceptance_label}" ${tipAttr(`Model estimate of how likely they are to accept, 0–100: their team-context gain (with their trade tendencies) blended 50/50 with market value. 60+ Likely, 35–59 Possible, under 35 Unlikely. Calibrated on real completed trades: a fair deal is about a coin flip.`)}>${s.acceptance_label} (${s.acceptance})</span>`;
@@ -179,77 +179,289 @@ function needCell(z) {
 }
 
 // ---------------------------------------------------------------- views
-async function viewDashboard() {
+// ---------------------------------------------------------------- home
+// This week at a glance: what to do next (worked out from the other pages), your matchup and
+// season, and what's coming up. Each card loads on its own so a slow one doesn't hold the page.
+Object.assign(HELP, {
+  todo: "Things worth doing now, worked out from the rest of the app: your lineup, the trade deadline, free agents, what's changed, the calendar and, after the season, the offseason checklist. Each one opens the page that handles it.",
+});
+const daysUntil = d => Math.round((new Date(d + "T00:00") - new Date(new Date().toDateString())) / 864e5);
+const whenTxt = d => { const n = daysUntil(d); return n < 0 ? `${-n} day${n === -1 ? "" : "s"} ago` : n === 0 ? "today" : n === 1 ? "tomorrow" : `in ${n} days`; };
+const plainWindow = w => `<span class="badge w-${w}">${WINDOW_LABEL[w] || w}</span>`;
+const initials = name => esc(String(name || "?").replace(/[^A-Za-z0-9 ]/g, " ").trim().split(/\s+|(?=[A-Z][a-z])/).filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?");
+const avatarHue = name => [...String(name || "")].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+const avatar = (name, cls = "") => `<span class="avatar ${cls}" style="--hue:${avatarHue(name)}" aria-hidden="true">${initials(name)}</span>`;
+
+async function viewHome() {
   const ov = await overview();
   const me = ov.teams.find(t => t.is_me);
-  const meT = me ? await teamData(me.roster_id) : null;
-  const rank = (key) => me ? [...ov.teams].sort((a, b) => b[key] - a[key]).findIndex(t => t.is_me) + 1 : "–";
-  const sells = meT ? meT.players.filter(p => meT.sell_candidates.includes(p.id)) : [];
   const errs = Object.entries(ov.source_errors || {});
-  if (me) setTimeout(() => { dashFeed(); dashOpportunity(me.roster_id); }, 0);
-  return `
-    ${errs.length ? `<div class="warnbox">Some value sources failed and were skipped: ${errs.map(([k, v]) => `${k} (${esc(v)})`).join("; ")}</div>` : ""}
-    ${me ? `<div class="card" id="dash-feed"><h2>Since your last visit</h2><p class="muted">Checking for changes…</p></div>` : ""}
-    <div id="dash-rising"></div>
-    ${me ? `<div class="card">
-      <div class="row spread">
-        <div><h1>${esc(me.manager)} ${windowBadge(me.window, me.window_source)}</h1>
-          <div class="muted">${ov.league.season} · ${me.wins}-${me.losses}${me.ties ? "-" + me.ties : ""} · ${fmt(me.fpts)} pts for · <a href="#/season">playoff odds</a> · <a href="#/team/${me.roster_id}">your team</a></div></div>
-        <div class="row">
-          <div class="stat"><div class="k">${hint("Franchise score", HELP.franchise)}</div><div class="v">${me.franchise_score}</div><div class="muted small">#${me.franchise_rank} of ${ov.teams.length} · <a href="#/rankings">rankings</a></div></div>
-          <div class="stat"><div class="k">${hint("Contend score", HELP.contend)}</div><div class="v">${me.contend_score}</div></div>
-          <div class="stat"><div class="k">${hint("Win-now rank", HELP.winnow)}</div><div class="v">${rank("starter_redraft")}/${ov.teams.length}</div></div>
-          <div class="stat"><div class="k">${hint("Dynasty rank", HELP.dynasty)}</div><div class="v">${rank("dynasty_total")}/${ov.teams.length}</div></div>
-          <div class="stat"><div class="k">${hint("Pick capital rank", HELP.picks)}</div><div class="v">${rank("pick_total")}/${ov.teams.length}</div></div>
-          <div class="stat"><div class="k">${hint("Roster age (value-wtd)", HELP.age)}</div><div class="v">${me.avg_age_weighted}</div></div>
-        </div>
+  const warn = errs.length ? `<div class="warnbox">Some value sources failed and were skipped: ${errs.map(([k, v]) => `${k} (${esc(v)})`).join("; ")}</div>` : "";
+  if (!me) return `${warn}<div class="warnbox">Couldn't find "${esc(ov.config.username)}" in this league. <a href="#/settings">Check Settings</a>.</div>${landscapeCard(ov, true)}`;
+  const meT = await teamData(me.roster_id);
+  const n = ov.teams.length;
+  const rank = key => [...ov.teams].sort((a, b) => b[key] - a[key]).findIndex(t => t.is_me) + 1;
+  const sells = meT.players.filter(p => meT.sell_candidates.includes(p.id));
+  const feed = api("/api/feed");
+  feed.catch(() => {});  // each card shows its own error
+  setTimeout(() => { homeTodo(me, feed); homeSide(me); dashFeed(feed); dashOpportunity(me.roster_id); }, 0);
+  const hr = new Date().getHours();
+  const hello = hr < 5 ? "Up late" : hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
+  const stat = (k, tip, v, d) => `<div class="hstat"><span class="k">${hint(k, tip)}</span><span class="v">${v}</span>${d ? `<span class="d">${d}</span>` : ""}</div>`;
+  const of = r => `#${r}<small>/${n}</small>`;
+  return `${warn}
+  <section class="hero">
+    <div class="hero-text">
+      <div class="eyebrow" id="home-when">${esc(ov.league.name)} · ${ov.league.season}</div>
+      <h1>${hello}, ${esc(me.manager)}</h1>
+      <div class="hero-meta">${windowBadge(me.window, me.window_source)} <span>${me.wins}-${me.losses}${me.ties ? "-" + me.ties : ""}</span><span>${fmt(me.fpts)} points for</span><a href="#/team/${me.roster_id}">Your team →</a></div>
+    </div>
+    <div class="hero-stats">
+      ${stat("Franchise", HELP.franchise, of(me.franchise_rank), `score ${me.franchise_score}`)}
+      ${stat("Contend", HELP.contend, me.contend_score, "score")}
+      ${stat("Win-now", HELP.winnow, of(rank("starter_redraft")), "starters")}
+      ${stat("Dynasty", HELP.dynasty, of(rank("dynasty_total")), "players")}
+      ${stat("Picks", HELP.picks, of(rank("pick_total")), "pick capital")}
+      ${stat("Roster age", HELP.age, me.avg_age_weighted, "value-weighted")}
+    </div>
+  </section>
+  <div class="home-grid">
+    <section class="card todo-card" aria-labelledby="todo-h">
+      <div class="card-head"><h2 id="todo-h">${hint("Do this next", HELP.todo)}</h2></div>
+      <div id="todo" class="todo" aria-live="polite">${[1, 2, 3].map(() => `<div class="todo-item"><div class="todo-body"><div class="skel skel-line w40"></div><div class="skel skel-line w80"></div><div class="skel skel-line"></div></div></div>`).join("")}</div>
+    </section>
+    <div class="home-side">
+      <section class="card" id="home-mu" aria-label="Matchup"><div class="card-head"><h2>Matchup</h2></div><div class="skel skel-line"></div><div class="skel skel-line w70"></div></section>
+      <section class="card" id="home-season" aria-label="Your season"><div class="card-head"><h2>Your season</h2></div><div class="skel skel-line"></div><div class="skel skel-line w70"></div></section>
+      <section class="card" id="home-cal" aria-label="Coming up"><div class="card-head"><h2>Coming up</h2></div><div class="skel skel-line"></div><div class="skel skel-line w70"></div></section>
+    </div>
+  </div>
+  <div class="card" id="dash-feed"><h2>Since your last visit</h2><p class="muted">Checking for changes…</p></div>
+  <div class="grid g2">
+    <div class="card"><div class="card-head"><h2>${hint("Sell candidates", HELP.sell)}</h2><a class="small" href="#/deadline">Deadline sell list →</a></div>
+      <p class="muted small">Aging, or producing above their dynasty price.</p>
+      ${sells.length ? sells.map(a => assetLine(a, { notes: true })).join("") : `<p class="muted">None flagged.</p>`}</div>
+    <div class="card"><div class="card-head"><h2>${hint("Positional outlook", HELP.outlook)}</h2><a class="small" href="#/partners">Find trades →</a></div>
+      ${posTable(meT)}
+      <p class="muted small">Now = starters' win-now value vs. the league. Future = dynasty value of your top players at each position. <a href="#/future">Your rebuild timeline →</a></p></div>
+  </div>
+  <div class="card" id="dash-opp"><h2>Free agents &amp; breakout targets</h2><p class="muted">Loading…</p></div>
+  ${landscapeCard(ov)}`;
+}
+
+function landscapeCard(ov, open = false) {
+  return `<details class="card fold"${open ? " open" : ""}><summary><span class="fold-title">League landscape</span>
+      <span class="muted small">Every team's window, strength, picks, needs and trade habits</span></summary>
+    <div class="scroll"><table>
+      <thead><tr><th>Team</th><th>${hint("Window", HELP.window)}</th><th class="num">${hint("Contend", HELP.contend)}</th>
+        <th class="num">${hint("Franchise", HELP.franchise)}</th><th>Record</th>
+        <th class="num">${hint("Win-now", HELP.winnowTotal)}</th><th class="num">${hint("Dynasty", HELP.dynastyTotal)}</th>
+        <th class="num">${hint("Picks", HELP.pickTotal)}</th><th class="num">${hint("Age", HELP.age)}</th>
+        <th>${hint("Needs", HELP.needs)}</th><th>${hint("Trade tendencies", HELP.tendencies)}</th></tr></thead>
+      <tbody>${ov.teams.map(t => `<tr class="click ${t.is_me ? "me" : ""}" onclick="location.hash='#/team/${t.roster_id}'">
+        <td><a href="#/team/${t.roster_id}"><b>${esc(t.manager)}</b></a><div class="muted small">${esc(t.team_name)}</div></td>
+        <td data-sort="${t.contend_score}">${windowBadge(t.window, t.window_source)}</td>
+        <td class="num">${t.contend_score}</td>
+        <td class="num">${t.franchise_score}</td>
+        <td data-sort="${t.wins + 0.5 * t.ties - t.losses / 100}">${t.wins}-${t.losses}</td>
+        <td class="num">${fmt(t.starter_redraft)}</td>
+        <td class="num">${fmt(t.dynasty_total)}</td>
+        <td class="num">${fmt(t.pick_total)}</td>
+        <td class="num">${t.avg_age_weighted}</td>
+        <td>${t.needs.map(p => `<span class="pos pos-${p}">${p}</span>`).join(" ") || '<span class="muted">–</span>'}</td>
+        <td>${tags(t.tags)}</td></tr>`).join("")}</tbody>
+    </table></div>
+    <p class="muted small">Contend score blends starting-lineup strength (win-now values), record and points scored, plus trade behavior. Values are on a 0–10,000 blended scale. <a href="#/rankings">Standings →</a></p>
+  </details>`;
+}
+
+// "Do this next": each source is optional; whatever loads gets ranked by how soon it matters.
+async function homeTodo(me, feedP) {
+  const safe = p => Promise.resolve(p).then(x => x, () => null);
+  const [L, C, D, W, F] = await Promise.all([safe(api("/api/lineup")), safe(cachedApi("calendar", "/api/calendar")),
+    safe(cachedApi("deadline", "/api/deadline")), safe(pickupsData()), safe(feedP)]);
+  const inSeason = !!(L && L.week);
+  const O = inSeason ? null : await safe(cachedApi("offseason", "/api/offseason"));
+  const host = $("#todo");
+  if (!host) return;
+  const when = $("#home-when");
+  if (when && C) when.textContent = `${state.ov.league.name} · ${C.week && inSeason ? `Week ${C.week}` : "Offseason"} · ${state.ov.league.season}`;
+  const items = [];
+  const names = xs => xs.length < 3 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
+  const dot = s => (s && !/[.!?]$/.test(s) ? s + "." : s || "");
+
+  if (D && D.deadline && D.deadline.open && (D.deadline.dates || []).length) {
+    const d = D.deadline.dates[0], days = daysUntil(d);
+    if (days >= 0 && days <= 28) {
+      const top = D.players[0], buyer = top && (top.buyers || [])[0];
+      items.push({ pri: days <= 7 ? 100 : 70, tone: days <= 7 ? "urgent" : "warn",
+        kicker: `Trade deadline · ${shortDate(d)} · ${whenTxt(d)}`,
+        title: top ? `Sell ${top.name}${buyer ? ` to ${buyer.manager}` : ""} before the deadline` : "The trade deadline is coming up",
+        text: top ? `${dot((top.reasons || [])[0])} Your sell list has ${D.players.length} player${D.players.length === 1 ? "" : "s"}${D.players.length > 1 ? `, also ${names(D.players.slice(1, 3).map(p => p.name))}` : ""}.`
+          : "Nobody on your roster is flagged to sell, so it's a good week to buy from rebuilders.",
+        href: "#/deadline", cta: top ? "See the sell list" : "Deadline" });
+    }
+  }
+  if (L && L.week && L.is_me) {
+    const X = L.changes;
+    if (X && X.start.length) {
+      items.push({ pri: 90, tone: L.flags.length ? "urgent" : "warn", kicker: `Lineup · week ${L.week}`,
+        title: `Make ${X.start.length} lineup change${X.start.length === 1 ? "" : "s"} in Sleeper`,
+        text: `Start ${names(X.start.map(p => p.name))}; bench ${names(X.sit.map(p => p.name))}. Projected ${L.proj_current.toFixed(1)} → ${L.proj_recommended.toFixed(1)}${L.win_current != null && L.win_current !== L.win_recommended ? `, win chance ${L.win_current}% → ${L.win_recommended}%` : ""}.`,
+        href: "#/lineup", cta: "Set lineup" });
+    } else if (L.flags.length) {
+      items.push({ pri: 85, tone: "urgent", kicker: `Lineup · week ${L.week}`, title: "Check your starters", text: dot(L.flags.join(". ")), href: "#/lineup", cta: "Lineup" });
+    } else {
+      items.push({ pri: 4, done: true, kicker: `Lineup · week ${L.week}`, title: "Your lineup is already the best one for this week", href: "#/lineup", cta: "Lineup" });
+    }
+  }
+  if (F && !F.baseline && F.items.length) {
+    const count = k => F.items.filter(x => x.kind === k).length;
+    const inj = F.items.filter(x => x.kind === "injury" && x.mine).length;
+    const parts = [["injury", "injury update", "injury updates"], ["value", "value move", "value moves"], ["trade", "trade", "trades"],
+      ["available", "newly available player", "newly available players"], ["breakout", "new breakout flag", "new breakout flags"], ["move", "notable add", "notable adds"]]
+      .map(([k, one, many]) => [count(k), one, many]).filter(([c]) => c).map(([c, one, many]) => `${c} ${c === 1 ? one : many}`);
+    items.push({ pri: inj ? 80 : 40, tone: inj ? "warn" : "info", kicker: "Since your last visit",
+      title: inj ? `${inj} injury update${inj === 1 ? "" : "s"} on your roster` : `${F.items.length} change${F.items.length === 1 ? "" : "s"} around your team and the league`,
+      text: dot(parts.join(", ")), scroll: "#dash-feed", cta: "Review" });
+  }
+  if (W && (W.suggestions || []).length) {
+    const s = W.suggestions[0], a = s.asset;
+    items.push({ pri: 60, tone: "info", kicker: "Free agents",
+      title: `Add ${a.name}${s.drop ? `, drop ${s.drop.asset.name}` : ""}`,
+      text: `${dot((s.why || [])[0])} Bid about $${s.bid.mid} ($${s.bid.lo}–$${s.bid.hi}).${W.suggestions.length > 1 ? ` ${W.suggestions.length - 1} more suggested add${W.suggestions.length === 2 ? "" : "s"}.` : ""}`,
+      href: "#/pickups", cta: "Free agents" });
+    const r = (W.rising || []).find(x => x.asset.id !== a.id);
+    if (r) items.push({ pri: 45, tone: "info", kicker: "Rising on waivers", title: `${r.asset.name} is rising`,
+      text: `${dot((r.rising_why || [])[0])} Bid about $${r.bid.mid}.`, href: "#/pickups", cta: "Free agents" });
+  }
+  if (O && (O.phases || []).length) {
+    const key = `offseason:${state.ov?.config?.league_id || ""}:${O.season}`;
+    let done = {};
+    try { done = JSON.parse(localStorage.getItem(key) || "{}"); } catch { /* private mode */ }
+    O.phases.flatMap(p => p.items.map(i => ({ ...i, phase: p }))).filter(i => !done[i.id]).slice(0, 2).forEach((i, k) =>
+      items.push({ pri: 78 - k, tone: k ? "info" : "warn", kicker: `Offseason · ${i.phase.title}`, title: i.title, text: i.text, href: i.link || "#/offseason", cta: "Open" }));
+  }
+  if (C && C.events) {
+    const e = C.events.find(e => daysUntil(e.date) >= 0 && daysUntil(e.date) <= 21 && !/^Trade deadline/.test(e.title));
+    if (e) items.push({ pri: 30, tone: "info", kicker: `Coming up · ${e.approx ? "around " : ""}${shortDate(e.date)}`, title: e.title, text: e.what, href: e.link || "#/calendar", cta: "Open" });
+  }
+  const plan = loadPlan();
+  if (plan.length) items.push({ pri: 20, tone: "info", kicker: "Trade plan", title: `${plan.length} trade${plan.length === 1 ? "" : "s"} in your plan`,
+    text: "See how they work together and which one to send first.", href: "#/plan", cta: "Plan" });
+  if (!items.some(i => !i.done)) items.push({ pri: 10, tone: "info", kicker: "Trade", title: "Look for a trade",
+    text: "Teams whose needs fit yours, with packages to offer each.", href: "#/partners", cta: "Find trades" });
+
+  items.sort((a, b) => b.pri - a.pri);
+  const lead = items.find(i => !i.done);
+  host.innerHTML = items.map(i => `<article class="todo-item tone-${i.done ? "done" : i.tone}">
+      <div class="todo-body"><div class="kicker">${i.done ? "✓ " : ""}${esc(i.kicker)}</div><div class="todo-title">${esc(i.title)}</div>${i.text ? `<div class="todo-text">${esc(i.text)}</div>` : ""}</div>
+      ${i.scroll ? `<button type="button" class="${i === lead ? "primary" : ""}" data-scroll="${i.scroll}">${esc(i.cta)}</button>`
+        : `<a class="btn${i === lead ? " primary" : ""}" href="${i.href}">${esc(i.cta)}</a>`}
+    </article>`).join("");
+  $$("[data-scroll]", host).forEach(b => b.onclick = () => { const t = $(b.dataset.scroll); if (t) t.scrollIntoView({ behavior: "smooth", block: "start" }); });
+}
+
+// The side cards: matchup, season, coming up.
+async function homeSide(me) {
+  const safe = p => Promise.resolve(p).then(x => x, () => null);
+  const [M, S, C] = await Promise.all([safe(api("/api/matchup")), safe(seasonData()), safe(cachedApi("calendar", "/api/calendar"))]);
+  const mu = $("#home-mu");
+  if (mu) {
+    if (M && M.week && M.me) {
+      const A = M.me, B = M.opp, win = M.win_pct;
+      const side = (T, who) => `<div class="mm-side ${who}"><span class="mm-name"><span class="mu-dot ${who}"></span> ${esc(T.manager)}</span>
+        <span class="mm-pts">${T.points.toFixed(1)}</span><span class="mm-proj">${T.to_play ? `proj ${T.final.toFixed(1)}` : "final"}</span></div>`;
+      mu.innerHTML = `<div class="card-head"><h2>Week ${M.week} matchup</h2>${M.games_on ? '<span class="live-pill">Live</span>' : ""}</div>
+        <div class="mu-mini">${side(A, "me")}${B ? side(B, "opp") : ""}</div>
+        ${B && win != null ? `<div class="probbar" role="img" aria-label="Win chance ${Math.round(win)}%"><i style="flex:${win}"></i><i style="flex:${100 - win}"></i></div>
+          <div class="small muted" style="margin-top:4px">${hint("Win chance", HELP.muWin)} ${Math.round(win)}%</div>` : ""}
+        <a class="card-link" href="#/matchup">Live matchup →</a>`;
+    } else mu.innerHTML = `<div class="card-head"><h2>Matchup</h2></div><p class="muted small">No game for you this week.</p><a class="card-link" href="#/matchup">Matchup →</a>`;
+  }
+  const se = $("#home-season");
+  if (se) {
+    const T = S && S.teams.find(t => t.roster_id === me.roster_id);
+    const rows = [];
+    if (T) {
+      rows.push(["Record", `${T.wins}-${T.losses}${T.ties ? "-" + T.ties : ""}`, S.weeks_left && S.weeks_left.length ? `${T.proj_wins.toFixed(1)} projected wins` : ""]);
+      rows.push([hint("Playoff odds", "From simulating the rest of the season with weekly projections."), `${Math.round(T.playoff_pct)}%`, T.title_pct >= 0.5 ? `title ${Math.round(T.title_pct)}%` : ""]);
+      if (S.draft_season && T.avg_slot) rows.push([`${S.draft_season} draft slot`, ord(Math.round(T.avg_slot)), "projected pick"]);
+    }
+    rows.push([hint("Rookie drafting", HELP.draftGrade), `<span id="home-grade">…</span>`, ""]);
+    se.innerHTML = `<div class="card-head"><h2>Your season</h2><a class="small" href="#/season">Odds →</a></div>
+      <dl class="kv">${rows.map(([k, v, d]) => `<dt>${k}</dt><dd><b>${v}</b>${d ? ` <span class="muted small">${d}</span>` : ""}</dd>`).join("")}</dl>`;
+    draftsData().then(D => {
+      const g = $("#home-grade"), r = (D.drafters.rookie || []).find(x => x.user_id === me.owner_id);
+      if (g) g.innerHTML = r && r.grade ? `<a href="#/drafts/${me.roster_id}">${gradeBadge(r.grade)}</a> <span class="muted small">#${r.rank} of ${(D.drafters.rookie || []).filter(x => x.rank).length}</span>` : '<span class="muted small">not enough picks yet</span>';
+    }).catch(() => { const g = $("#home-grade"); if (g) g.textContent = "–"; });
+  }
+  const ca = $("#home-cal");
+  if (ca) {
+    const up = C ? C.events.filter(e => daysUntil(e.date) >= 0).slice(0, 4) : [];
+    ca.innerHTML = `<div class="card-head"><h2>Coming up</h2><a class="small" href="#/calendar">Calendar →</a></div>
+      ${up.length ? `<ul class="upcoming">${up.map(e => `<li><span class="up-date"><b>${shortDate(e.date)}</b><span>${e.approx ? "around" : whenTxt(e.date)}</span></span>
+        <a href="${e.link || "#/calendar"}">${esc(e.title)}</a></li>`).join("")}</ul>` : '<p class="muted small">Nothing on the calendar.</p>'}`;
+  }
+}
+
+// ---------------------------------------------------------------- managers
+async function viewManagers() {
+  const ov = await overview();
+  setTimeout(() => draftsData().then(D => {
+    for (const el of $$("[data-grade-owner]")) {
+      const r = (D.drafters.rookie || []).find(x => x.user_id === el.dataset.gradeOwner);
+      if (r && r.grade) el.innerHTML = `<span class="muted small">Drafting</span> ${gradeBadge(r.grade)}`;
+    }
+  }).catch(() => {}), 0);
+  const teams = [...ov.teams].sort((a, b) => (b.is_me - a.is_me) || a.franchise_rank - b.franchise_rank);
+  return `<div class="page-head"><h1>Managers</h1>
+    <p class="lede">Every manager in the league, you first, then by franchise rank. Open one for their roster and needs, how they trade, how they draft and their pickups.</p></div>
+  <div class="mgr-grid">${teams.map(t => `<a class="mgr-card${t.is_me ? " me" : ""}" href="#/team/${t.roster_id}">
+      <div class="mgr-top">${avatar(t.manager)}<div class="mgr-id"><b>${esc(t.manager)}</b>${t.is_me ? ' <span class="badge tag">you</span>' : ""}<div class="muted small">${esc(t.team_name || "")}</div></div>${plainWindow(t.window)}</div>
+      <div class="mgr-stats"><div><b>${t.wins}-${t.losses}${t.ties ? "-" + t.ties : ""}</b><span>record</span></div><div><b>#${t.franchise_rank}</b><span>franchise</span></div>
+        <div><b>${t.contend_score}</b><span>contend</span></div><div><b>${t.n_trades}</b><span>trade${t.n_trades === 1 ? "" : "s"}</span></div></div>
+      <div class="mgr-foot"><span>${t.needs.length ? `<span class="muted small">Needs</span> ${t.needs.map(p => `<span class="pos pos-${p}">${p}</span>`).join(" ")}` : '<span class="muted small">No pressing needs</span>'}</span>
+        <span data-grade-owner="${esc(t.owner_id || "")}"></span></div>
+      ${(t.tags || []).length ? `<div class="mgr-tags">${t.tags.slice(0, 4).map(x => `<span class="badge tag">${esc(x)}</span>`).join("")}</div>` : ""}
+    </a>`).join("")}</div>`;
+}
+
+// One manager: a header with the tabs (overview, how they trade, drafting, pickups, trades).
+const MGR_TABS = [["overview", "Overview"], ["trading", "How they trade"], ["drafting", "Drafting"], ["pickups", "Pickups"], ["trades", "Trades"]];
+const mgrHref = (tab, rid) => ({ overview: `#/team/${rid}`, trading: `#/team/${rid}/trading`, drafting: `#/drafts/${rid}`, pickups: `#/waivers/${rid}`, trades: `#/team/${rid}/trades` })[tab];
+function managerHead(ov, t, tab) {
+  const rid = t.roster_id;
+  state.crumb = tab === "overview" ? [t.manager] : [[t.manager, `#/team/${rid}`], MGR_TABS.find(x => x[0] === tab)[1]];
+  setTimeout(() => {
+    const sw = $("#team-switch");
+    if (sw) sw.onchange = e => (location.hash = mgrHref(tab, e.target.value));
+    draftsData().then(D => {
+      const host = $("#team-dgrade"), r = (D.drafters.rookie || []).find(x => x.user_id === t.owner_id);
+      if (host && r && r.grade) host.innerHTML = `<a class="small" href="#/drafts/${rid}" ${tipAttr(HELP.draftGrade)}>Rookie drafting ${gradeBadge(r.grade)} <span class="muted">#${r.rank} of ${(D.drafters.rookie || []).filter(x => x.rank).length}</span></a>`;
+    }).catch(() => {});
+  }, 0);
+  return `<header class="mgr-head">
+    <div class="mgr-headrow">
+      ${avatar(t.manager, "lg")}
+      <div class="mgr-title"><h1>${esc(t.manager)} ${windowBadge(t.window, t.window_source)}</h1>
+        <div class="muted">${esc(t.team_name || "")}${t.team_name ? " · " : ""}${t.wins}-${t.losses}${t.ties ? "-" + t.ties : ""} · ${fmt(t.fpts)} pts · contend score ${t.contend_score} · franchise #${t.franchise_rank} of ${ov.teams.length}</div>
+        <div class="mgr-tagrow">${tags(t.tags)} <span id="team-dgrade"></span></div></div>
+      <div class="mgr-actions">
+        ${t.is_me ? "" : `<button class="primary" onclick='openInEvaluator({b:${rid},aGives:[],bGives:[]})'>Trade with ${esc(t.manager)}</button>`}
+        <label class="field">Manager<select id="team-switch">${ov.teams.map(x => `<option value="${x.roster_id}" ${x.roster_id === rid ? "selected" : ""}>${esc(x.manager)}${x.is_me ? " (you)" : ""}</option>`).join("")}</select></label>
       </div>
-      <div class="grid g2" style="margin-top:10px">
-        <div>
-          <h3>${hint("Sell candidates", HELP.sell)} (aging or producing above their dynasty price)</h3>
-          <p class="small"><a href="#/deadline">Deadline sell list →</a> · <a href="#/future">Your rebuild timeline →</a> · <a href="#/calendar">Your calendar →</a></p>
-          ${sells.length ? sells.map(a => assetLine(a, { notes: true })).join("") : `<p class="muted">None flagged.</p>`}
-        </div>
-        <div>
-          <h3>${hint("Positional outlook", HELP.outlook)}</h3>
-          ${posTable(meT)}
-          <p class="muted small">Now = starters' win-now value vs. league. Future = dynasty value of your top players at each position.</p>
-          <p><a href="#/partners">Find trades →</a></p>
-        </div>
-      </div>
-    </div>` : `<div class="warnbox">Couldn't find "${esc(ov.config.username)}" in this league. Check Settings.</div>`}
-    ${me ? `<div class="card" id="dash-opp"><h2>Free agents &amp; breakout targets</h2><p class="muted">Loading…</p></div>` : ""}
-    <div class="card">
-      <div class="row spread"><h2>League landscape</h2><a class="small" href="#/rankings">Rankings →</a></div>
-      <div class="scroll"><table>
-        <thead><tr><th>Team</th><th>${hint("Window", HELP.window)}</th><th class="num">${hint("Contend", HELP.contend)}</th>
-          <th class="num">${hint("Franchise", HELP.franchise)}</th><th>Record</th>
-          <th class="num">${hint("Win-now", HELP.winnowTotal)}</th><th class="num">${hint("Dynasty", HELP.dynastyTotal)}</th>
-          <th class="num">${hint("Picks", HELP.pickTotal)}</th><th class="num">${hint("Age", HELP.age)}</th>
-          <th>${hint("Needs", HELP.needs)}</th><th>${hint("Trade tendencies", HELP.tendencies)}</th></tr></thead>
-        <tbody>${ov.teams.map(t => `<tr class="click ${t.is_me ? "me" : ""}" onclick="location.hash='#/team/${t.roster_id}'">
-          <td><b>${esc(t.manager)}</b><div class="muted small">${esc(t.team_name)}</div></td>
-          <td data-sort="${t.contend_score}">${windowBadge(t.window, t.window_source)}</td>
-          <td class="num">${t.contend_score}</td>
-          <td class="num">${t.franchise_score}</td>
-          <td data-sort="${t.wins + 0.5 * t.ties - t.losses / 100}">${t.wins}-${t.losses}</td>
-          <td class="num">${fmt(t.starter_redraft)}</td>
-          <td class="num">${fmt(t.dynasty_total)}</td>
-          <td class="num">${fmt(t.pick_total)}</td>
-          <td class="num">${t.avg_age_weighted}</td>
-          <td>${t.needs.map(p => `<span class="pos pos-${p}">${p}</span>`).join(" ") || '<span class="muted">–</span>'}</td>
-          <td>${tags(t.tags)}</td></tr>`).join("")}</tbody>
-      </table></div>
-      <p class="muted small">Contend score blends starting-lineup strength (win-now values), record and points scored, plus trade behavior. Values are on a 0–10,000 blended scale.</p>
-    </div>`;
+    </div>
+    <nav class="tabs" aria-label="${esc(t.manager)}">${MGR_TABS.map(([k, label]) => `<a href="${mgrHref(k, rid)}" class="tab${k === tab ? " on" : ""}"${k === tab ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>
+  </header>`;
 }
 
 const FEED_GROUPS = [["injury", "Injuries on your roster"], ["value", "Value moves on your roster"], ["trade", "Trades"],
   ["available", "Newly available"], ["breakout", "New breakout flags"], ["move", "Notable adds elsewhere"]];
-async function dashFeed() {
+async function dashFeed(pending) {
   const host = $("#dash-feed");
   let F;
-  try { F = await api("/api/feed"); } catch (e) { if (host) host.innerHTML = `<h2>Since your last visit</h2><div class="warnbox">${esc(e.message)}</div>`; return; }
+  try { F = await (pending || api("/api/feed")); } catch (e) { if (host) host.innerHTML = `<h2>Since your last visit</h2><div class="warnbox">${esc(e.message)}</div>`; return; }
   if (!$("#dash-feed")) return;
   const head = `<div class="row spread"><h2>Since your last visit${F.since ? ` <span class="muted small">(${esc(F.since.replace("T", " "))})</span>` : ""}</h2>
     ${!F.baseline ? `<button id="feed-seen">Mark all as seen</button>` : ""}</div>`;
@@ -280,17 +492,17 @@ async function dashFeed() {
       if (seen === null) seen = s.built;
       if (version === null) version = s.version;
       if (s.restart_needed) {  // the server's own code changed after it started: only a restart picks it up
-        el.innerHTML = `· <span class="chip on" ${tipAttr("The app's server code was updated after the server started. Stop it and start it again (.\\run.ps1), then reload the page.")}>Restart the server to update</span>`;
+        el.innerHTML = `<span class="chip on" ${tipAttr("The app's server code was updated after the server started. Stop it and start it again (.\\run.ps1), then reload the page.")}>Restart the server to update</span>`;
         return;
       }
       if (s.version && version && s.version !== version) {  // the app itself was updated: this tab runs old code
-        el.innerHTML = `· <button class="chip on" id="new-version">New version · reload</button>`;
+        el.innerHTML = `<button class="chip on" id="new-version">New version · reload</button>`;
         $("#new-version").onclick = () => location.reload();
         return;
       }
       el.innerHTML = s.built > seen
-        ? `· <button class="chip on" id="new-data">New data · refresh</button>`
-        : `· updated ${ago(s.built)}`;
+        ? `<button class="chip on" id="new-data">New data · refresh</button>`
+        : `Updated ${ago(s.built)}`;
       const b = $("#new-data");
       if (b) b.onclick = () => { seen = s.built; invalidate(); route(); tick(); };
     } catch {}
@@ -298,6 +510,13 @@ async function dashFeed() {
   tick();
   setInterval(tick, 60000);
 })();
+
+function risingLine(r, short) {
+  const a = r.asset, why = short ? r.rising_why.slice(0, 1) : r.rising_why;
+  return `<div class="asset">${posBadge(a.pos)}<div class="name">${pName(a)} <span class="muted small">${assetMeta(a)}</span>
+    <ul class="notes" style="margin:2px 0 0">${why.map(w => `<li>${esc(w)}</li>`).join("")}</ul></div>
+    <span class="val small"><b>bid ~$${r.bid.mid}</b><br><span class="muted">$${r.bid.lo}–$${r.bid.hi}</span></span></div>`;
+}
 
 async function dashOpportunity(me) {
   const host = $("#dash-opp");
@@ -308,16 +527,11 @@ async function dashOpportunity(me) {
   const targets = B.players.filter(r => r.owner_rid != null && r.owner_rid !== me && r.value < 4000).slice(0, 4);
   const line = (a, right) => `<div class="asset">${posBadge(a.pos)}<div class="name">${pName(a)} <span class="muted small">${assetMeta(a)}</span>
     <div>${sigChips(a)}</div></div><span class="val small">${right}</span></div>`;
-  const rise = $("#dash-rising");
-  if (rise && W.rising.length) rise.innerHTML = `<div class="card"><div class="row spread"><h2>${hint("Rising on waivers", HELP.rising)}</h2><a class="small" href="#/pickups">All free agents →</a></div>
-    ${W.rising.map(r => { const a = r.asset;
-      return `<div class="asset">${posBadge(a.pos)}<div class="name">${pName(a)} <span class="muted small">${assetMeta(a)}</span>
-        <ul class="notes" style="margin:2px 0 0">${r.rising_why.map(w => `<li>${esc(w)}</li>`).join("")}</ul></div>
-        <span class="val small"><b>bid ~$${r.bid.mid}</b><br><span class="muted">$${r.bid.lo}–$${r.bid.hi}</span></span></div>`; }).join("")}</div>`;
-  $("#dash-opp").innerHTML = `<h2>Free agents &amp; breakout targets</h2><div class="grid g2">
+  $("#dash-opp").innerHTML = `<div class="card-head"><h2>Free agents &amp; breakout targets</h2><a class="small" href="#/pickups">All free agents →</a></div><div class="grid g3">
+    <div><h3>${hint("Rising on waivers", HELP.rising)}</h3>
+      ${W.rising.slice(0, 4).map(r => risingLine(r, true)).join("") || '<p class="muted">Nobody rising right now.</p>'}</div>
     <div><h3>${hint("Best adds for you", HELP.pickupScore)}</h3>
-      ${W.suggestions.slice(0, 4).map(s => line(s.asset, `${hint("score", HELP.pickupScore)} ${fmt(s.score)}<br><span class="muted">bid ~$${s.bid.mid}</span>`)).join("") || '<p class="muted">Nobody beats your weakest player right now.</p>'}
-      <p><a href="#/pickups">All free agents →</a></p></div>
+      ${W.suggestions.slice(0, 4).map(s => line(s.asset, `${hint("score", HELP.pickupScore)} ${fmt(s.score)}<br><span class="muted">bid ~$${s.bid.mid}</span>`)).join("") || '<p class="muted">Nobody beats your weakest player right now.</p>'}</div>
     <div><h3>${hint("Buy before the breakout", "Players on other rosters (worth under 4,000) with the highest breakout scores.")}</h3>
       ${targets.map(r => line(r, `${hint("breakout", HELP.breakout)} ${r.breakout}<br><span class="muted">${esc(r.owner)}</span>`)).join("") || '<p class="muted">None flagged.</p>'}
       <p><a href="#/breakouts">All breakouts →</a></p></div>
@@ -352,7 +566,7 @@ function suggestionCard(s, partnerRid) {
 async function viewPartners() {
   const [ov, partners] = await Promise.all([overview(), api("/api/suggestions")]);
   const me = ov.teams.find(t => t.is_me);
-  return `<div class="card"><h1>Find trades</h1>
+  return `<div class="card"><h1>Best trade partners</h1>
     <p class="muted">You're set as a <b>${WINDOW_LABEL[me.window]}</b>. Suggestions look for value arbitrage: assets worth more to them than to you
       (e.g. aging producers to contenders) for assets worth more to you (youth, picks). They're tuned by each manager's trade history.
       Acceptance is a model estimate, not a guarantee.</p></div>
@@ -540,49 +754,63 @@ async function runEval() {
 }
 
 // ---------------------------------------------------------------- team
-async function viewTeam(rid) {
+async function viewTeam(rid, sub) {
   const ov = await overview();
   rid = rid ? +rid : ov.me ?? ov.teams[0].roster_id;
   const t = await teamData(rid);
+  const tab = sub === "trading" || sub === "trades" ? sub : "overview";
+  setTimeout(() => wireTeam(t, tab), 0);
+  const body = tab === "trading" ? teamTrading(t) : tab === "trades" ? teamTrades(t) : teamOverview(t);
+  return managerHead(ov, t, tab) + body;
+}
+
+// A player's model notes, folded under a count so long tables stay scannable.
+const noteFold = notes => notes && notes.length ? `<details class="note-fold"><summary>${notes.length} note${notes.length === 1 ? "" : "s"}</summary><ul class="notes">${notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></details>` : "";
+
+function teamOverview(t) {
   const td = t.tendencies || {};
-  const aff = (label, v, hint) => `<tr><td>${label}</td><td style="width:45%">${centerBar(v * 100, 100)}</td><td class="num small">${v > 0 ? "+" : ""}${(v ?? 0).toFixed(2)}</td><td class="muted small">${hint}</td></tr>`;
-  setTimeout(() => wireTeam(t), 0);
-  return `<div class="card">
-    <div class="row spread">
-      <div><h1>${esc(t.manager)} ${windowBadge(t.window, t.window_source)}</h1>
-        <div class="muted">${esc(t.team_name)} · ${t.wins}-${t.losses} · ${fmt(t.fpts)} pts · contend score ${t.contend_score}</div>
-        <div style="margin-top:4px">${tags(t.tags)} <span id="team-dgrade"></span></div></div>
-      <div class="row">
-        <select id="team-switch">${ov.teams.map(x => `<option value="${x.roster_id}" ${x.roster_id === rid ? "selected" : ""}>${esc(x.manager)}</option>`).join("")}</select>
-        <label class="field">Window
-          <select id="window-set">
-            <option value="">Auto (${t.window_source === "auto" ? WINDOW_LABEL[t.window] : "model"})</option>
-            ${["contend", "middle", "rebuild"].map(w => `<option value="${w}" ${t.window_source === "you" && t.window === w ? "selected" : ""}>${WINDOW_LABEL[w]}</option>`).join("")}
-          </select></label>
-        <a class="btn" href="#/drafts/${rid}">Draft report</a>
-        <a class="btn" href="#/waivers/${rid}">Pickup report</a>
-        ${t.is_me ? "" : `<button class="primary" onclick='openInEvaluator({b:${rid},aGives:[],bGives:[]})'>Trade with ${esc(t.manager)}</button>`}
-      </div>
-    </div>
-  </div>
-  <div class="grid g2">
-    <div class="card"><h2>Roster</h2><div class="scroll"><table>
+  return `<div class="grid g2">
+    <div class="card"><div class="card-head"><h2>Roster</h2><span class="muted small">${t.players.length} players · ${fmt(t.players.reduce((s, a) => s + (a.value || 0), 0))} total value</span></div>
+    <div class="scroll"><table>
       <thead><tr><th></th><th>Player</th><th class="num">Value</th><th class="num">Win-now</th><th class="num">FC</th><th class="num">KTC</th><th class="num">DP</th></tr></thead>
       <tbody>${t.players.map(a => `<tr>
         <td>${posBadge(a.pos)}</td>
         <td><b>${playerLink(a.id, a.name)}</b> ${a.starter ? '<span class="badge tag">starter</span>' : ""}${t.sell_candidates.includes(a.id) ? ' <span class="badge w-rebuild">sell?</span>' : ""}${a.breakout >= 35 ? ` <span class="badge tag" ${tipAttr(HELP.breakout)}>breakout ${a.breakout}</span>` : ""}
           <div class="muted small">${assetMeta(a)}</div>
-          ${a.notes.length || a.user_note ? `<ul class="notes">${a.user_note ? `<li><b>You:</b> ${esc(a.user_note)}</li>` : ""}${a.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}</td>
+          ${a.user_note ? `<ul class="notes"><li><b>You:</b> ${esc(a.user_note)}</li></ul>` : ""}
+          ${noteFold(a.notes)}</td>
         <td class="num"><b>${fmt(a.value)}</b></td><td class="num">${fmt(a.redraft)}</td>
         <td class="num">${fmt(a.sources.fantasycalc)}</td><td class="num">${fmt(a.sources.ktc)}</td><td class="num">${fmt(a.sources.dynastyprocess)}</td></tr>`).join("")}</tbody>
     </table></div>
     <h3>Draft picks</h3>${t.picks.map(a => assetLine(a)).join("") || '<p class="muted">None</p>'}
     </div>
     <div>
-      <div class="card"><h2>Needs</h2>${posTable(t)}</div>
-      <div class="card"><h2>Manager profile</h2>
-        <ul class="notes" style="color:var(--text);font-size:13px">${(td.notes || []).map(n => `<li>${esc(n)}</li>`).join("")}</ul>
-        ${td.n_trades ? `<table style="margin-top:8px"><tbody>
+      <div class="card"><div class="card-head"><h2>Needs</h2></div>
+        <p class="small">${WINDOW_PLAY[t.window] || ""}</p>
+        ${posTable(t)}
+        ${t.surplus && t.surplus.length ? `<p class="small">Deep at ${t.surplus.map(posBadge).join(" ")}: ${t.is_me ? "trade from strength" : "ask for one"}.</p>` : ""}
+        <label class="field" style="margin-top:10px">${hint("Window", HELP.window)}
+          <select id="window-set">
+            <option value="">Auto (${t.window_source === "auto" ? WINDOW_LABEL[t.window] : "model"})</option>
+            ${["contend", "middle", "rebuild"].map(w => `<option value="${w}" ${t.window_source === "you" && t.window === w ? "selected" : ""}>${WINDOW_LABEL[w]}</option>`).join("")}
+          </select></label></div>
+      <div class="card"><div class="card-head"><h2>How they trade</h2><a class="small" href="#/team/${t.roster_id}/trading">More →</a></div>
+        ${(td.notes || []).length ? `<ul class="notes" style="color:var(--text);font-size:13px">${td.notes.slice(0, 4).map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : '<p class="muted small">No trades to judge by yet.</p>'}
+        ${t.manager_note ? `<p class="small"><b>Your note:</b> ${esc(t.manager_note)}</p>` : ""}</div>
+      <div class="card"><div class="card-head"><h2>Recent trades</h2><a class="small" href="#/team/${t.roster_id}/trades">All ${t.trades.length} →</a></div>
+        ${t.trades.length ? t.trades.slice(-2).reverse().map(tradeBlock).join("") : '<p class="muted">No trades.</p>'}</div>
+    </div>
+  </div>`;
+}
+
+function teamTrading(t) {
+  const td = t.tendencies || {};
+  const aff = (label, v, hint) => `<tr><td>${label}</td><td style="width:45%">${centerBar(v * 100, 100)}</td><td class="num small">${v > 0 ? "+" : ""}${(v ?? 0).toFixed(2)}</td><td class="muted small">${hint}</td></tr>`;
+  return `<div class="grid g2">
+    <div>
+      <div class="card"><h2>${hint("Manager profile", HELP.tendencies)}</h2>
+        <ul class="notes" style="color:var(--text);font-size:13px">${(td.notes || []).map(n => `<li>${esc(n)}</li>`).join("") || '<li class="muted">No trades to judge by yet.</li>'}</ul>
+        ${td.n_trades ? `<table data-nosort style="margin-top:8px"><tbody>
           ${aff("Consolidation", td.consolidation, "+ gets fewer, better pieces")}
           ${aff("Pick appetite", td.pick_affinity, "+ buys picks")}
           ${aff("Youth appetite", td.youth_affinity, "+ gets younger")}
@@ -590,30 +818,59 @@ async function viewTeam(rid) {
           ${aff("Trade edge", Math.max(-1, Math.min(1, td.value_edge * 4)), "+ wins trades (total return)")}
         </tbody></table>
         <p class="muted small">Confidence ${Math.round(td.confidence * 100)}%, based on ${td.n_trades} trade(s). The trade edge is by ${hint("total return", HELP.totalReturn)}: points scored plus value kept or cashed out, so it includes hindsight.</p>` : ""}
-        <h3>Your notes on this manager</h3>
-        <textarea id="mgr-note" placeholder="e.g. Loves Bills players, slow to respond, always counters…">${esc(t.manager_note)}</textarea>
-        <button id="save-mgr-note" style="margin-top:6px">Save note</button>
       </div>
-      <div class="card"><h2>Trade history</h2>${t.trades.length ? t.trades.slice().reverse().map(tradeBlock).join("") : '<p class="muted">No trades.</p>'}</div>
+      <div class="card"><h2>Your notes on ${t.is_me ? "yourself" : esc(t.manager)}</h2>
+        <textarea id="mgr-note" placeholder="e.g. Loves Bills players, slow to respond, always counters…">${esc(t.manager_note)}</textarea>
+        <button id="save-mgr-note" style="margin-top:6px">Save note</button></div>
     </div>
+    <div id="mgr-scout" class="card"><h2>Calculator and offers</h2><div class="skel skel-line"></div><div class="skel skel-line w70"></div></div>
   </div>`;
 }
 
-function wireTeam(t) {
-  // Rookie drafting grade (from the draft report), next to the manager's tags.
-  draftsData().then(D => {
-    const host = $("#team-dgrade"), r = (D.drafters.rookie || []).find(x => x.user_id === t.owner_id);
-    if (host && r && r.grade) host.innerHTML = `<a class="small" href="#/drafts/${t.roster_id}" ${tipAttr(HELP.draftGrade)}>Rookie drafting ${gradeBadge(r.grade)} <span class="muted">#${r.rank} of ${(D.drafters.rookie || []).filter(x => x.rank).length}</span></a>`;
-  }).catch(() => {});
-  $("#team-switch").onchange = e => (location.hash = `#/team/${e.target.value}`);
-  $("#window-set").onchange = async e => {
+// Which calculator their trades lean toward, and the offers you've logged with them.
+async function loadMgrScout(t) {
+  let S = null;
+  try { S = await api(`/api/scout?b=${t.roster_id}${state.ov && state.ov.me != null ? `&a=${state.ov.me}` : ""}`); } catch (e) { /* shown below */ }
+  const host = $("#mgr-scout");
+  if (!host) return;
+  if (!S) { host.innerHTML = `<h2>Calculator and offers</h2><p class="muted small">Couldn't load this right now.</p>`; return; }
+  const C = S.calc, G = S.gaps, O = S.odds;
+  const res = v => v == null ? "–" : `<span class="${signCls(v)}">${pct(v, 0)}</span>`;
+  const calc = C && C.lean
+    ? `<p>Trades by <b>${CALC_NAME[C.lean]}</b> <span class="badge ${C.strength >= 0.5 ? "acc-Likely" : "acc-Possible"}" ${tipAttr(HELP.calcLean)}>${C.strength >= 0.5 ? "clear" : "likely"} lean</span></p>
+       <p class="small">Over ${C.n} trades their side averaged ${res(C.avg_gain.ktc)} on KTC and ${res(C.avg_gain.dynastyprocess)} on DP. Build offers that look fair on ${CALC_NAME[C.lean]}.</p>
+       ${!t.is_me && G && G.offer.length ? `<p class="small"><b>Offer:</b> ${SRC[C.lean]} rates these of yours above the consensus: ${G.offer.map(x => `${pName(x)} <span class="delta-pos">+${x.pct}%</span>`).join(", ")}.</p>` : ""}
+       ${!t.is_me && G && G.ask.length ? `<p class="small"><b>Ask for:</b> it rates these of theirs below: ${G.ask.map(x => `${pName(x)} <span class="delta-neg">${x.pct}%</span>`).join(", ")}.</p>` : ""}`
+    : C && C.n ? `<p class="small">${C.n < S.min_trades ? `Only ${C.n} trade${C.n === 1 ? "" : "s"}, too few to tell.` : `No clear lean over ${C.n} trades.`}
+        Their side averaged ${res(C.avg_gain.ktc)} on KTC and ${res(C.avg_gain.dynastyprocess)} on DP.</p>`
+    : `<p class="small muted">${S.calc_error ? "KTC history unavailable." : "No trades to judge by yet."}</p>`;
+  const offers = (S.offers || []).map(o => `<li>${esc(o.date)}: ${o.sent_by === "them" ? `they offered ${o.get.map(a => esc(a.name)).join(" + ")} for your ${o.give.map(a => esc(a.name)).join(" + ")}` : `you offered ${o.give.map(a => esc(a.name)).join(" + ")} for ${o.get.map(a => esc(a.name)).join(" + ")}`}
+      (<span class="${signCls(o.then.pct)}">${pct(o.then.pct, 0)}</span> for you then) · ${esc(o.outcome_label.toLowerCase())}</li>`).join("");
+  host.innerHTML = `<h2>${hint("Calculator", HELP.calcLean)}</h2>${calc}
+    <p class="muted small">From their past trades (and offers you've logged), valued on each calculator on that date. FantasyCalc keeps no history, so it can't be checked.</p>
+    ${O ? `<h3>This season</h3><p class="small">Playoff odds <b>${Math.round(O.playoff_pct)}%</b> · title <b>${Math.round(O.title_pct)}%</b></p>` : ""}
+    ${t.is_me ? "" : `<h3>Offers you've logged</h3>${offers ? `<ul class="notes" style="color:var(--text)">${offers}</ul>` : '<p class="muted small">None yet.</p>'}
+    <p class="small"><a href="#/offers">Offer log →</a></p>`}`;
+}
+
+function teamTrades(t) {
+  return `<div class="card"><div class="card-head"><h2>Trades</h2><span class="muted small">${t.trades.length} trade${t.trades.length === 1 ? "" : "s"}, newest first, graded by ${hint("total return", HELP.totalReturn)}</span></div>
+    ${t.trades.length ? t.trades.slice().reverse().map(tradeBlock).join("") : '<p class="muted">No trades.</p>'}
+    <p class="small"><a href="#/history">Every trade in the league →</a></p></div>`;
+}
+
+function wireTeam(t, tab) {
+  const w = $("#window-set");
+  if (w) w.onchange = async e => {
     await api("/api/window", { method: "POST", body: { user_id: t.owner_id, window: e.target.value || null } });
     invalidate(); toast("Window updated"); route();
   };
-  $("#save-mgr-note").onclick = async () => {
+  const save = $("#save-mgr-note");
+  if (save) save.onclick = async () => {
     await api("/api/notes", { method: "POST", body: { kind: "manager", key: t.owner_id, text: $("#mgr-note").value } });
     invalidate(); toast("Note saved");
   };
+  if (tab === "trading") loadMgrScout(t);
 }
 
 function tradeBlock(tx) {
@@ -648,7 +905,7 @@ function wirePlayers() {
       && (!dis || a.notes.some(n => n.startsWith("Sources disagree")))).slice(0, 400);
     $("#p-table tbody").innerHTML = rows.map(a => `<tr>
       <td>${posBadge(a.pos)}</td>
-      <td><b>${playerLink(a.id, a.name)}</b> <span class="muted small">${assetMeta(a)}</span>${a.notes.length ? `<ul class="notes">${a.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}</td>
+      <td><b>${playerLink(a.id, a.name)}</b> <span class="muted small">${assetMeta(a)}</span>${noteFold(a.notes)}</td>
       <td><a href="#/team/${a.owner_rid}">${esc(a.owner)}</a></td>
       <td class="num"><b>${fmt(a.value)}</b>${a.override != null ? `<div class="muted small">mkt ${fmt(a.market)}</div>` : ""}</td>
       <td class="num">${fmt(a.redraft)}</td>
@@ -808,7 +1065,9 @@ async function viewSettings() {
   const c = ov.config;
   const [ovr, L] = await Promise.all([api("/api/overrides"), api("/api/leagues")]);
   setTimeout(wireSettings, 0);
-  return `<div class="grid g2">
+  setTimeout(wireAppearance, 0);
+  return `<div class="page-head"><h1>Settings</h1><p class="lede">Your leagues, how players are valued, the app's look, and the health of its data.</p></div>
+  <div class="grid g2">
     <div class="card"><h2>League</h2>
       <p style="margin-top:0"><b>${esc(ov.league.name)}</b> <span class="muted">· ${ov.league.season} · viewing as</span> <b>${esc(c.username)}</b>
         ${ov.me == null ? ' <span class="delta-neg small">(no team found: pick yours below)</span>' : ""}</p>
@@ -853,6 +1112,17 @@ async function viewSettings() {
       <p class="muted small">Scale all pick values in a round to match how your league values picks (e.g. 1.2 = 20% higher than market).</p>
       <button class="primary" id="s-save-val">Save valuation settings</button>
     </div>
+    <div class="card"><h2>Appearance</h2>
+      <div class="seg" role="group" aria-label="Color theme" id="s-theme">${[["", "Match my device"], ["light", "Light"], ["dark", "Dark"]].map(([v, l]) =>
+        `<button type="button" data-theme-set="${v}" aria-pressed="false">${l}</button>`).join("")}</div>
+      <p class="muted small">Saved in this browser. The moon and sun button at the top switches too.</p>
+      <h3>Keyboard shortcuts</h3>
+      <table data-nosort class="keys"><tbody>
+        <tr><td><kbd>/</kbd> or <kbd>Ctrl</kbd> <kbd>K</kbd></td><td>Search players, managers and pages from anywhere</td></tr>
+        <tr><td><kbd>↑</kbd> <kbd>↓</kbd> <kbd>Enter</kbd></td><td>Move through search results and open one</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td>Close search or a tooltip</td></tr>
+        <tr><td><kbd>←</kbd> <kbd>→</kbd> <kbd>Space</kbd></td><td>In a Wrapped recap: back, next, pause</td></tr>
+      </tbody></table></div>
     <div class="card" id="s-phone"><h2>Open on your phone</h2><p class="muted small">Checking…</p></div>
     <div class="card" id="s-health"><h2>Data health</h2><p class="muted small">Checking…</p></div>
   </div>`;
@@ -890,6 +1160,16 @@ const shortAgo = t => {
   const m = Math.round((Date.now() / 1000 - t) / 60);
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
 };
+
+function wireAppearance() {
+  const sync = () => {
+    let cur = "";
+    try { cur = localStorage.getItem("theme") || ""; } catch { /* private mode */ }
+    $$("[data-theme-set]").forEach(b => { const on = b.dataset.themeSet === cur; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); });
+  };
+  $$("[data-theme-set]").forEach(b => b.onclick = () => { setTheme(b.dataset.themeSet || null); sync(); });
+  sync();
+}
 
 function wireSettings() {
   loadPhone();
@@ -1258,7 +1538,7 @@ function onResize(...fns) {
 }
 
 async function viewDraftTeam(rid) {
-  const D = await draftsData();
+  const [D, ov] = await Promise.all([draftsData(), overview()]);
   rid = +rid;
   const team = D.teams.find(t => t.roster_id === rid);
   if (!team) return `<div class="warnbox">No such team.</div>`;
@@ -1272,10 +1552,8 @@ async function viewDraftTeam(rid) {
   const draftTiles = D.drafts.filter(x => team.drafts[x.id]).map(x => { const s = team.drafts[x.id];
     return `<div class="tile"><div class="k">${esc(x.label)}</div><div class="v">${compact(s.now_value)}</div>
       <div class="d">from ${compact(s.draft_value)} on draft day · ${pctTxt(s.change_pct)}</div></div>`; }).join("");
-  return `<div class="card"><div class="row spread">
-      <div><h1>${esc(team.manager)} · drafts</h1><div class="muted"><a href="#/drafts">← Past drafts</a> · <a href="#/waivers/${rid}">Pickup report</a> · <a href="#/team/${rid}">Team page</a></div></div>
-      <select onchange="location.hash='#/drafts/'+this.value">${D.teams.map(t => `<option value="${t.roster_id}" ${t.roster_id === rid ? "selected" : ""}>${esc(t.manager)}</option>`).join("")}</select>
-    </div></div>
+  const mt = ov.teams.find(x => x.roster_id === rid);
+  return `${mt ? managerHead(ov, mt, "drafting") : ""}
   <div class="filters">
     ${segCtl("Draft", "draft", [["all", "All drafts"], ...D.drafts.filter(x => team.drafts[x.id]).map(x => [x.id, x.label])])}
     ${segCtl("Measure", "measure", [["series", "Total value"], ["index", "Index (draft day = 100)"]])}
@@ -1429,7 +1707,7 @@ function drawWaivers(W) {
 }
 
 async function viewWaiverTeam(rid) {
-  const W = await waiversData();
+  const [W, ov] = await Promise.all([waiversData(), overview()]);
   rid = +rid;
   const team = W.teams.find(t => t.roster_id === rid);
   if (!team) return `<div class="warnbox">No such team.</div>`;
@@ -1438,10 +1716,8 @@ async function viewWaiverTeam(rid) {
   const ps = W.pickups.filter(p => p.roster_id === rid && (key === "all" || String(p.season) === key)).sort((a, b) => b.date.localeCompare(a.date));
   setTimeout(() => drawWaiverTeam(W, team), 0);
   const n = W.teams.length;
-  return `<div class="card"><div class="row spread">
-      <div><h1>${esc(team.manager)} · pickups</h1><div class="muted"><a href="#/waivers">← Pickup history</a> · <a href="#/drafts/${rid}">Draft report</a> · <a href="#/team/${rid}">Team page</a></div></div>
-      <select onchange="location.hash='#/waivers/'+this.value">${W.teams.map(t => `<option value="${t.roster_id}" ${t.roster_id === rid ? "selected" : ""}>${esc(t.manager)}</option>`).join("")}</select>
-    </div></div>
+  const mt = ov.teams.find(x => x.roster_id === rid);
+  return `${mt ? managerHead(ov, mt, "pickups") : ""}
   <div class="filters">${wvSeg(W)}</div>
   <div class="card"><div class="tiles">
     <div class="tile"><div class="k">${hint("Pickups", HELP.pickups)}</div><div class="v">${s.n}</div><div class="d muted">${s.claims} claims · ${s.fa} free agents · #${rank("n")} of ${n}</div></div>
@@ -1563,7 +1839,7 @@ async function viewRankings() {
       <td class="num">${fmt(t.franchise_value)}</td><td class="num">${fmt(t.core)}</td><td class="num">${fmt(t.depth)}</td><td class="num">${fmt(t.pick_value)}</td>
       ${R.pick_seasons.map(s => `<td class="num">${fmt(t.pick_seasons[s])}</td>`).join("")}
       <td class="num">${fmt(t.win_now)}</td><td class="num">${t.age}</td>
-      <td class="small">${t.top_players.map(p => `${posBadge(p.pos)} ${pName(p)}`).join("<br>")}</td></tr>`).join("")}</tbody>
+      <td class="small nowrap">${t.top_players.map(p => `${posBadge(p.pos)} ${pName(p)}`).join("<br>")}</td></tr>`).join("")}</tbody>
   </table></div></div>
   <div class="grid g2">
     <div class="card"><h2>${hint("League map", HELP.leagueMap)}</h2>
@@ -1750,6 +2026,8 @@ async function viewPickups() {
     </table></div>
     <p class="muted small">Only players who beat your weakest active player by 50+ points are shown. Bids assume he's on waivers; once he clears, he's free.</p>
   </div>
+  ${W.rising.length ? `<div class="card"><h2>${hint("Rising on waivers", HELP.rising)}</h2>
+    <div class="grid g2">${W.rising.map(r => risingLine(r)).join("")}</div></div>` : ""}
   <div class="grid g2">
     <div class="card"><h2>Available players: upside vs. value to you</h2>
       ${legendHTML([{ label: "Suggested adds", color: "var(--series-1)" }, { label: "Other available players", color: "var(--context-line)" }])}
@@ -2279,6 +2557,7 @@ const pName = (x, name = x.name) => {
 async function viewPlayer(pid) {
   const P = await api(`/api/player/${encodeURIComponent(pid)}`);
   const a = P.player, o = P.outlook;
+  state.crumb = [a.name];
   setTimeout(() => drawPlayer(P), 0);
   return `<div class="card"><div class="row spread">
       <div><h1>${posBadge(a.pos)} ${esc(a.name)} ${verdictBadge(o)}</h1>
@@ -3531,6 +3810,7 @@ function ttNode(h, label) {
 }
 async function viewTree(tid) {
   const T = await api(`/api/trade-tree/${encodeURIComponent(tid)}`);
+  state.crumb = ["Trade tree"];
   const side = s => {
     const S = s.summary;
     return `<div class="card${s.user_id === T.me ? " me-card" : ""}"><div class="row spread"><h2>${esc(s.manager)}'s side</h2></div>
@@ -3894,46 +4174,6 @@ function playWrapped(W) {
   stage.querySelector('[data-wr="close"]').focus();
 }
 
-// ---------------------------------------------------------------- navigation
-// Pages are grouped into sections by what you're doing. URLs are unchanged, so old links work.
-const ICONS = {
-  home: '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
-  league: '<circle cx="12" cy="8" r="7"/><polyline points="8.21 13.89 7 23 12 20 17 23 15.79 13.88"/>',
-  trades: '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
-  players: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
-  draft: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
-};
-const SECTIONS = [
-  { id: "home", label: "Home", pages: [["#/", "Dashboard"], ["#/matchup", "Matchup"], ["#/lineup", "Lineup"], ["#/calendar", "Calendar"], ["#/offseason", "Offseason"], ["#/track", "Track record"]] },
-  { id: "league", label: "League", pages: [["#/rankings", "Rankings"], ["#/season", "Playoff odds"], ["#/future", "Timeline"], ["#/team", "Teams"], ["#/recap", "Weekly recap"], ["#/wrapped", "Wrapped"], ["#/records", "Record book"]] },
-  { id: "trades", label: "Trades", pages: [["#/partners", "Find trades"], ["#/trade", "Evaluate"], ["#/plan", "Plan"], ["#/offers", "Offer log"], ["#/deadline", "Deadline"], ["#/secondhalf", "Second half"], ["#/prices", "League prices"], ["#/history", "Trade history"]] },
-  { id: "players", label: "Players", pages: [["#/players", "Rostered"], ["#/breakouts", "Breakouts"], ["#/buylow", "Buy low"], ["#/pickups", "Free agents"], ["#/waivers", "Pickup history"]] },
-  { id: "draft", label: "Draft", pages: [["#/draftday", "Draft day"], ["#/draftprep", "Upcoming draft"], ["#/hitrates", "Hit rates"], ["#/roster", "Roster room"], ["#/drafts", "Past drafts"]] },
-];
-const lastPage = {};  // section id -> last page visited there, so a section tab returns you to it
-
-function sectionOf(h) {
-  for (const s of SECTIONS)
-    for (const [href] of s.pages)
-      if (h === href || (href !== "#/" && h.startsWith(href + "/"))) return [s, href];
-  if (h.startsWith("#/player/")) return [SECTIONS.find(s => s.id === "players"), null];
-  return [null, null];
-}
-
-function renderNav(h) {
-  const [sec, page] = sectionOf(h);
-  if (sec && page) lastPage[sec.id] = h;
-  $("#nav").innerHTML = SECTIONS.map(s => `<a href="${lastPage[s.id] || s.pages[0][0]}" class="${s === sec ? "active" : ""}"${s === sec ? ' aria-current="true"' : ""}>
-    <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">${ICONS[s.id]}</svg><span>${s.label}</span></a>`).join("");
-  const sub = $("#subnav");
-  sub.hidden = !sec || sec.pages.length < 2;
-  sub.innerHTML = sec ? sec.pages.map(([href, label]) => `<a href="${href}" class="${href === page ? "active" : ""}"${href === page ? ' aria-current="page"' : ""}>${label}</a>`).join("") : "";
-  const act = $("#subnav a.active");  // on phones the page tabs can scroll sideways; keep the current one in view
-  if (act && sub.scrollWidth > sub.clientWidth) sub.scrollLeft = act.offsetLeft - 40;
-  $("#gear").classList.toggle("active", h === "#/settings");
-}
-
-// ---------------------------------------------------------------- router
 // ---------------------------------------------------------------- second half
 Object.assign(HELP, {
   h2Outlook: "Points a game expected from here, in your league's scoring: the average of a usage model (points, targets and carries so far; backtested on 2016–2025 seasons) and Sleeper's projections for the remaining weeks.",
@@ -4281,41 +4521,3 @@ async function viewMatchup(rid, week) {
     ${viewer}${list}</div>
   <div class="grid g2">${lineupCard(A, "me")}${lineupCard(B, "opp")}</div>`;
 }
-
-const ROUTES = [
-  [/^#?\/?$/, viewDashboard], [/^#\/partners$/, viewPartners], [/^#\/trade$/, viewTrade],
-  [/^#\/team(?:\/(\d+))?$/, viewTeam], [/^#\/players$/, viewPlayers], [/^#\/history$/, viewHistory],
-  [/^#\/drafts$/, viewDrafts], [/^#\/drafts\/(\d+)$/, viewDraftTeam],
-  [/^#\/waivers$/, viewWaivers], [/^#\/waivers\/(\d+)$/, viewWaiverTeam],
-  [/^#\/rankings$/, viewRankings], [/^#\/records$/, viewRecords], [/^#\/season$/, viewSeason], [/^#\/player\/(\w+)$/, viewPlayer], [/^#\/draftprep$/, viewDraftPrep], [/^#\/pickups$/, viewPickups], [/^#\/breakouts$/, viewBreakouts],
-  [/^#\/deadline$/, viewDeadline], [/^#\/buylow$/, viewBuyLow], [/^#\/future$/, viewFuture], [/^#\/prices$/, viewPrices],
-  [/^#\/recap(?:\/(\d+))?$/, viewRecap], [/^#\/roster$/, viewRoster], [/^#\/hitrates$/, viewHitRates], [/^#\/calendar$/, viewCalendar], [/^#\/lineup(?:\/(\d+))?$/, viewLineup], [/^#\/secondhalf(?:\/(\d+))?$/, viewSecondHalf], [/^#\/plan$/, viewPlan],
-  [/^#\/track$/, viewTrack], [/^#\/draftday(\/replay)?(?:\/(\d+))?$/, viewDraftDay], [/^#\/offseason$/, viewOffseason],
-  [/^#\/matchup(?:\/(\d+))?(?:\/(\d+))?$/, viewMatchup],
-  [/^#\/wrapped(?:\/(\d+))?$/, viewWrapped],
-  [/^#\/offers$/, viewOffers],
-  [/^#\/tree\/([\w-]+)$/, viewTree],
-  [/^#\/settings$/, viewSettings],
-];
-async function route() {
-  const h = location.hash || "#/";
-  clearTimeout(state.poll);  // the live draft room's refresh stops when you leave it
-  renderNav(h);
-  const view = $("#view");
-  for (const [re, fn] of ROUTES) {
-    const m = h.match(re);
-    if (m) {
-      if (!view.innerHTML.trim() || fn === viewPartners) view.innerHTML = `<p class="muted">Loading…</p>`;
-      try {
-        view.innerHTML = await fn(...m.slice(1));
-        makeSortable(view);
-        const ov = await overview();
-        $("#league-name").textContent = `· ${ov.league.name} ${ov.league.season}`;
-      } catch (e) { view.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; }
-      return;
-    }
-  }
-  view.innerHTML = `<p>Not found.</p>`;
-}
-window.addEventListener("hashchange", route);
-route();

@@ -25,8 +25,10 @@ pytestmark = pytest.mark.skipif(not os.environ.get("SMOKE"), reason="set SMOKE=1
 # Route -> text that only appears once that page has rendered.
 ROUTES = {
     "#/": "League landscape", "#/rankings": "Franchise rankings", "#/season": "Playoff odds",
-    "#/draftprep": "<h1>Upcoming draft", "#/partners": "<h1>Find trades", "#/trade": "Team A gives",
-    "#/team": "Manager profile", "#/players": "Rostered players", "#/pickups": "<h1>Free agents",
+    "#/draftprep": "<h1>Upcoming draft", "#/partners": "<h1>Best trade partners", "#/trade": "Team A gives",
+    "#/team": "<h1>Managers", "#/team/1": "<h2>Roster</h2>", "#/team/1/trading": "Manager profile", "#/team/1/trades": "<h2>Trades</h2>",
+    "#/drafts/1": "Drafter profile", "#/waivers/1": "All pickups",
+    "#/players": "Rostered players", "#/pickups": "<h1>Free agents",
     "#/breakouts": "Breakout watch", "#/drafts": "<h1>Past drafts", "#/waivers": "<h1>Pickup history",
     "#/history": "<h1>Trade history", "#/records": "Record book", "#/settings": "Valuation",
     "#/deadline": "<h1>Deadline sell list", "#/buylow": "<h1>Buy low", "#/future": "<h1>Rebuild timeline", "#/prices": "<h1>League prices",
@@ -156,7 +158,8 @@ def test_plan_post(server):
     assert nxt["applied"] == 1 and all(t["roster_id"] != me for t in nxt["suggestions"])
 
 
-@pytest.mark.parametrize("path", ["static/manifest.json", "static/icon-192.png", "static/apple-touch-icon.png", "static/logo.svg"])
+@pytest.mark.parametrize("path", ["static/manifest.json", "static/icon-192.png", "static/apple-touch-icon.png", "static/logo.svg",
+                                  "static/shell.js", "static/fonts/inter-latin-wght-normal.woff2"])
 def test_phone_install_files(server, path):
     with urllib.request.urlopen(f"{server}/{path}", timeout=60) as r:
         assert r.status == 200
@@ -187,3 +190,10 @@ def test_page(server, route):
     assert "data-js-error" not in dom, f"{route}: JavaScript error"
     assert "Not found." not in dom
     assert 'aria-current="true"' in dom or route == "#/settings", f"{route}: no section highlighted in the nav"
+    if route != "#/settings":
+        assert 'aria-current="page"' in dom, f"{route}: no tab highlighted under the section"
+    if route.split("/")[1] in ("", "matchup", "lineup", "calendar", "partners", "deadline", "buylow", "breakouts", "secondhalf",
+                               "rankings", "season", "future", "recap", "wrapped", "history", "offers", "prices", "draftprep", "draftday"):
+        assert 'class="modes"' in dom, f"{route}: the tab's views (pill bar) are missing"
+    if route.startswith(("#/team/", "#/drafts/", "#/waivers/", "#/player/")):
+        assert 'class="crumbs"' in dom or 'class="mgr-head"' in dom, f"{route}: no breadcrumbs"
