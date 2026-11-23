@@ -850,3 +850,22 @@ def test_trade_tree_follows_returns_and_draws_each_deal_once():
     assert deals(tree).count("t3") == 1
     S = T["sides"][0]["summary"]
     assert [a["name"] for a in S["held"]] == ["W"] and S["held_value"] == 900
+
+
+def test_draft_grades_are_vs_the_league_and_short_records_count_less():
+    from app import drafts
+    pk = lambda uid, rnd, dv, tr, pos="WR": {"draft_id": "d1", "kind": "rookie", "round": rnd, "user_id": uid, "drafter": uid, "pos": pos,
+                                             "draft_value": dv, "total_return": tr, "points": 0.0, "name": f"{uid}{rnd}{tr}", "pick_no": 1, "draft": "2026 Rookie draft"}
+    # Round 1 returned 80% on average: a pick that returned 100% beat the league by 20% of its value.
+    picks = [pk("a", 1, 1000, 1000), pk("b", 1, 1000, 600)]
+    drafts._grade(picks)
+    assert [p["vs_league"] for p in picks] == [200, -200]
+    # A short great record vs. a long good one: the long record ranks first.
+    many = [pk("long", 2, 1000, 1150) for _ in range(30)] + [pk("short", 2, 1000, 1400) for _ in range(3)] + [pk("x", 2, 1000, 900) for _ in range(30)]
+    drafts._grade(many)
+    out = drafts.drafters(many, {"long", "short", "x"})
+    assert set(out) == {"rookie", "startup"}  # graded apart; no combined view
+    ranks = {r["user_id"]: r["rank"] for r in out["rookie"]}
+    assert ranks["long"] == 1 and ranks["short"] == 2
+    # Letter grades from the shrunk score: a short record drifts toward a C.
+    assert [drafts.letter(x) for x in (8, 4, 0, -5, -9, None)] == ["A", "B", "C", "D", "F", None]

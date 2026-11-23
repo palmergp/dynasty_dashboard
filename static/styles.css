@@ -513,3 +513,11 @@ a.btn { display: inline-block; text-decoration: none; }
 .tt-deal { flex: 0 0 auto; width: 160px; margin: 4px 12px 0 0; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--accent);
   background: rgba(110,168,254,.08); position: relative; }
 .tt-deal::after { content: ""; position: absolute; right: -13px; top: 15px; width: 12px; border-top: 2px solid var(--accent); }
+
+/* Draft picks tables: players no longer with the team that drafted them are dimmed a little */
+tr.muted-row td { opacity: .78; }
+
+/* Rookie drafting grade badge */
+.grade { display: inline-flex; align-items: center; justify-content: center; min-width: 1.7em; padding: 1px 6px; border-radius: 6px; font-weight: 800; color: #fff; }
+.tile .v .grade { font-size: 26px; min-width: 1.6em; }
+.grade-A { background: #15803d; } .grade-B { background: #4d7c0f; } .grade-C { background: #57534e; } .grade-D { background: #b45309; } .grade-F { background: #b91c1c; }

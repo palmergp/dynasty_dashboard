@@ -131,17 +131,49 @@ def parse_trades(lg) -> list[dict]:
     return out
 
 
+def _total_return(lg, trades) -> dict:
+    """(trade id, user_id) -> that side's total-return edge (retro.py: points scored plus value
+    kept or cashed out, minus the same for what they sent), as a share of the bigger side.
+    Also marks each trade's total-return winner and whether it was undone. Empty if the
+    retrospective can't be built (no value history): profiles then use today's values."""
+    from . import retro
+    try:
+        R = retro.get(lg)
+    except Exception as e:
+        print(f"total return unavailable for profiles: {e}")
+        return {}
+    by_id = {t["id"]: t for t in R["trades"]}
+    edge = {}
+    for t in trades:
+        r = by_id.get(t["id"])
+        if not r:
+            continue
+        t["winner"] = r["total"]["leader"]
+        t["edge_pct"] = r["total"]["pct"]
+        t["undone"] = r.get("undone")
+        for s in r["sides"]:
+            ret = s["ret"]
+            size = max(ret["total"], ret["total"] - ret["net"]) or 1
+            edge[(t["id"], s["user_id"])] = ret["net"] / size
+    return edge
+
+
 def build(lg) -> dict:
     """user_id -> tendency profile."""
     trades = parse_trades(lg)
     lg.parsed_trades = trades
+    total = _total_return(lg, trades)
     first = _first_season(lg)
     league_first = min(first.values()) if first else lg.season
     by_user = defaultdict(list)
     for t in trades:
+        if t.get("undone"):
+            continue  # sent straight back: not a real deal
         for s in t["sides"]:
             if s["user_id"]:
                 partners = [o["user_id"] for o in t["sides"] if o is not s]
+                if (t["id"], s["user_id"]) in total:
+                    s["edge"] = total[(t["id"], s["user_id"])]
                 by_user[s["user_id"]].append((t, s, partners, 1.0))
     try:
         from . import offers
@@ -199,7 +231,8 @@ def _profile(rows, uid, names, my_uid, first_season, league_first, season, floor
         count_diff.append(w * (nr - ns))
         fewer += w >= 1 and nr < ns
         size = max(s["recv_value"], s["sent_value"], 1)
-        edges.append(w * (s["recv_value"] - s["sent_value"]) / size)
+        # Completed trades: their total-return edge when there is one; offers: the value gap then.
+        edges.append(w * (s["edge"] if "edge" in s else (s["recv_value"] - s["sent_value"]) / size))
         for a in s["received"]:
             pos_net[a["pos"]] += w * a["value"]
             volume += w * a["value"]
@@ -277,10 +310,10 @@ def _profile(rows, uid, names, my_uid, first_season, league_first, season, floor
         notes.append(f"Has been moving {dump}s out.")
     if prof["value_edge"] >= 0.08:
         tags.append("Shark")
-        notes.append(f"Has come out ahead by about {prof['value_edge'] * 100:.0f}% per trade{' (with the offers they turned down)' if floors else ''}. Expect hard negotiating.")
+        notes.append(f"Has come out ahead by about {prof['value_edge'] * 100:.0f}% per trade on total return{' (with the offers they turned down)' if floors else ''}. Expect hard negotiating.")
     elif prof["value_edge"] <= -0.08:
         tags.append("Generous")
-        notes.append(f"Has given up about {abs(prof['value_edge']) * 100:.0f}% per trade. Room to ask for more.")
+        notes.append(f"Has given up about {abs(prof['value_edge']) * 100:.0f}% per trade on total return. Room to ask for more.")
     if prof["partners"]:
         top, cnt = next(iter(prof["partners"].items()))
         if cnt >= 2:

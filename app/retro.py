@@ -72,6 +72,15 @@ def _undone(trades) -> dict:
     return out
 
 
+def get(lg) -> dict:
+    """The trade retrospective for this League build, computed once and shared by every page
+    (and by the trade profiles, which grade trades by total return too)."""
+    R = getattr(lg, "_retro", None)
+    if R is None:
+        R = lg._retro = analyze(lg)
+    return R
+
+
 def point_rates(lg) -> dict:
     """Value per fantasy point by position: a typical player's expected value drop over the
     next year divided by a full season at his points per game (this league, this season)."""

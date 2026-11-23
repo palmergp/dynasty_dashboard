@@ -22,6 +22,7 @@ from .values import SOURCE_LABELS
 app = FastAPI(title="Front Office")
 _lock = threading.Lock()
 _state: dict = {"league": None, "built": 0.0}
+_STARTED = time.time()  # when this server process started, to spot server code changed since
 
 
 def league(force: bool = False) -> League:
@@ -396,7 +397,7 @@ def draft_report():
     if not memo or memo[0] is not lg:
         memo = (lg, _clean(drafts.analyze(lg)))
         _state["drafts"] = memo
-    return {**memo[1], "me": lg.me["roster_id"] if lg.me else None}
+    return {**memo[1], "me": lg.me["roster_id"] if lg.me else None, "me_user": lg.me["owner_id"] if lg.me else None}
 
 
 @app.get("/api/rankings")
@@ -688,7 +689,14 @@ def data_health():
 
 @app.get("/api/status")
 def status():
-    return {"built": _state["built"], "auto_refresh_minutes": config.load().get("auto_refresh_minutes"), "version": _ui_version()}
+    return {"built": _state["built"], "auto_refresh_minutes": config.load().get("auto_refresh_minutes"), "version": _ui_version(),
+            "restart_needed": _server_code_changed()}
+
+
+def _server_code_changed() -> bool:
+    """True when any of the server's Python files changed after this process started: the page
+    loads new scripts on reload, but the server keeps running its old code until restarted."""
+    return any(f.stat().st_mtime > _STARTED + 2 for f in (ROOT / "app").glob("*.py"))
 
 
 def _ui_version() -> int:
@@ -740,7 +748,7 @@ def feed_seen():
 @app.get("/api/trade-review")
 def trade_review():
     lg = league()
-    out = _memo("retro", lg, lambda: _clean(retro.analyze(lg)))
+    out = _memo("retro", lg, lambda: _clean(retro.get(lg)))
     return {**out, "me": lg.me["owner_id"] if lg.me else None}
 
 
@@ -748,7 +756,7 @@ def trade_review():
 def trade_tree(tid: str):
     """Where each side's return from a trade went next, and next, until today."""
     lg = league()
-    R = _memo("retro", lg, lambda: _clean(retro.analyze(lg)))
+    R = _memo("retro", lg, lambda: _clean(retro.get(lg)))
     out = tradetree.build(R, tid)
     if not out:
         raise HTTPException(404, "No such trade")

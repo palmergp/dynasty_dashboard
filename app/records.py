@@ -146,7 +146,7 @@ def analyze(lg) -> dict:
                        key=lambda r: -r["points"])[:TOP]
 
     # ---- trades
-    R = retro.analyze(lg)
+    R = retro.get(lg)
     R = {**R, "trades": [t for t in R["trades"] if not t["undone"]]}  # reversed trades aren't records
 
     def trade_row(t, moment):
@@ -181,16 +181,27 @@ def analyze(lg) -> dict:
         for did, s in t["drafts"].items():
             if did == "all" or did not in dmeta:
                 continue
+            picks = sorted((p for p in D["picks"] if p["roster_id"] == t["roster_id"] and p["draft_id"] == did), key=lambda p: p["pick_no"])
             classes.append({"manager": t["manager"], "draft": dmeta[did]["label"], "kind": dmeta[did]["kind"],
                             "n": s["n"], "draft_value": s["draft_value"], "now_value": s["now_value"],
-                            "change": s["now_value"] - s["draft_value"], "change_pct": s["change_pct"], "best": s["best"]})
+                            "change": s["now_value"] - s["draft_value"], "change_pct": s["change_pct"], "best": s["best"],
+                            "points": s.get("points"), "total_return": s.get("total_return"), "tr_change_pct": s.get("tr_change_pct"),
+                            "vs_league_pct": s.get("vs_league_pct"),
+                            "picks": [{k: p.get(k) for k in ("player_id", "name", "pos", "round", "pick_no", "draft_value", "points", "points_all",
+                                                             "now_value", "total_return", "tr_change", "status", "on_roster")} for p in picks]})
     early = set(D.get("early_drafts") or [])
     for c in classes:
         c["early"] = c["draft"] in early
-    # Classes are ranked by % change so a 20-round startup and a 3-round rookie class compare
-    # fairly, and startup and rookie drafts are ranked separately.
+    # Classes are ranked by return vs. the league (total return against what the league's picks
+    # in the same draft and rounds returned, as a % of draft capital), so a 20-round startup and a
+    # 3-round rookie class compare fairly; startup and rookie drafts are ranked separately.
     ranked = lambda kind, sign: sorted((c for c in classes if c["kind"] == kind and c["n"] >= 2 and c["draft_value"] > 0),
-                                       key=lambda c: -sign * c["change_pct"])[:TOP]
+                                       key=lambda c: -sign * (c["vs_league_pct"] if c.get("vs_league_pct") is not None else c["change_pct"]))[:TOP]
+    dr_all = [r for r in D.get("drafters", {}).get("rookie", []) if r["rank"]]  # drafters are graded on rookie drafts
+    slim = lambda r: {k: r[k] for k in ("user_id", "manager", "current", "rank", "drafts", "n", "capital", "total_return", "return_pct",
+                                        "vs_league_pct", "beat_rate", "hit_rate", "bust_rate", "notes", "best", "worst", "grade")}
+    best_drafters = [slim(r) for r in dr_all[:TOP]]
+    worst_drafters = [slim(r) for r in dr_all[::-1][:TOP]]
     steals = sorted(D["picks"], key=lambda p: -p["change"])[:TOP]
     busts = sorted(D["picks"], key=lambda p: p["change"])[:TOP]
     pick_row = lambda p: {"player_id": p.get("player_id"), "name": p["name"], "pos": p["pos"], "manager": p["manager"], "draft": p["draft"],
@@ -216,7 +227,7 @@ def analyze(lg) -> dict:
         "season_records": {"points": most_pf, "record": best_rec},
         "players": {"games": best_games, "franchise": franchise},
         "trades": {"peak": fleece_peak, "total": fleece_total, "now": fleece_now, "then": fleece_then, "flips": flips},
-        "drafts": {"best_rookie": ranked("rookie", 1), "worst_rookie": ranked("rookie", -1),
+        "drafts": {"best_drafters": best_drafters, "worst_drafters": worst_drafters, "best_rookie": ranked("rookie", 1), "worst_rookie": ranked("rookie", -1),
                    "best_startup": ranked("startup", 1), "worst_startup": ranked("startup", -1), "steals": [pick_row(p) for p in steals],
                    "busts": [pick_row(p) for p in busts]},
         "pickups": {"value": pick_value, "points": pick_points, "bids": big_bids, "free": free},

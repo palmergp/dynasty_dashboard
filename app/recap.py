@@ -232,11 +232,17 @@ def analyze(lg, week: int | None = None) -> dict:
     for t in getattr(lg, "parsed_trades", []):
         if str(t["season"]) != str(lg.season) or t["week"] != week:
             continue
-        best = max(t["sides"], key=lambda s: s["recv_value"] - s["sent_value"])
-        size = max(best["recv_value"], best["sent_value"]) or 1
-        edge = (best["recv_value"] - best["sent_value"]) / size * 100
+        if t.get("undone"):
+            continue
+        if "edge_pct" in t:  # total return (retro.py): for a trade this fresh, mostly today's values
+            verdict = f"Edge {t['winner']} (+{t['edge_pct']:.0f}% on total return)" if t.get("winner") else "Even on total return"
+        else:
+            best = max(t["sides"], key=lambda s: s["recv_value"] - s["sent_value"])
+            size = max(best["recv_value"], best["sent_value"]) or 1
+            edge = (best["recv_value"] - best["sent_value"]) / size * 100
+            verdict = f"Edge {best['manager']} (+{edge:.0f}% at today's values)" if edge >= 5 else "Even at today's values"
         trades.append({"sides": [{"manager": s["manager"], "gets": [a["name"] for a in s["received"]] or ["FAAB"]} for s in t["sides"]],
-                       "verdict": f"Edge {best['manager']} (+{edge:.0f}% at today's values)" if edge >= 5 else "Even at today's values"})
+                       "verdict": verdict})
     bids = []
     for tx in sleeper.transactions(lid, week):
         if tx.get("type") == "waiver" and tx.get("status") == "complete" and (tx.get("settings") or {}).get("waiver_bid"):

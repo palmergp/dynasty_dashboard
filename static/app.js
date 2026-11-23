@@ -279,6 +279,10 @@ async function dashFeed() {
       if (!el || !s.built) return;
       if (seen === null) seen = s.built;
       if (version === null) version = s.version;
+      if (s.restart_needed) {  // the server's own code changed after it started: only a restart picks it up
+        el.innerHTML = `· <span class="chip on" ${tipAttr("The app's server code was updated after the server started. Stop it and start it again (.\\run.ps1), then reload the page.")}>Restart the server to update</span>`;
+        return;
+      }
       if (s.version && version && s.version !== version) {  // the app itself was updated: this tab runs old code
         el.innerHTML = `· <button class="chip on" id="new-version">New version · reload</button>`;
         $("#new-version").onclick = () => location.reload();
@@ -547,7 +551,7 @@ async function viewTeam(rid) {
     <div class="row spread">
       <div><h1>${esc(t.manager)} ${windowBadge(t.window, t.window_source)}</h1>
         <div class="muted">${esc(t.team_name)} · ${t.wins}-${t.losses} · ${fmt(t.fpts)} pts · contend score ${t.contend_score}</div>
-        <div style="margin-top:4px">${tags(t.tags)}</div></div>
+        <div style="margin-top:4px">${tags(t.tags)} <span id="team-dgrade"></span></div></div>
       <div class="row">
         <select id="team-switch">${ov.teams.map(x => `<option value="${x.roster_id}" ${x.roster_id === rid ? "selected" : ""}>${esc(x.manager)}</option>`).join("")}</select>
         <label class="field">Window
@@ -583,9 +587,9 @@ async function viewTeam(rid) {
           ${aff("Pick appetite", td.pick_affinity, "+ buys picks")}
           ${aff("Youth appetite", td.youth_affinity, "+ gets younger")}
           ${["QB", "RB", "WR", "TE"].map(p => aff(`${p} appetite`, td.pos_affinity[p], `+ adds ${p} value`)).join("")}
-          ${aff("Trade edge", Math.max(-1, Math.min(1, td.value_edge * 4)), "+ wins trades (by today's values)")}
+          ${aff("Trade edge", Math.max(-1, Math.min(1, td.value_edge * 4)), "+ wins trades (total return)")}
         </tbody></table>
-        <p class="muted small">Confidence ${Math.round(td.confidence * 100)}%, based on ${td.n_trades} trade(s). Trades are valued at today's prices, so the trade edge includes hindsight.</p>` : ""}
+        <p class="muted small">Confidence ${Math.round(td.confidence * 100)}%, based on ${td.n_trades} trade(s). The trade edge is by ${hint("total return", HELP.totalReturn)}: points scored plus value kept or cashed out, so it includes hindsight.</p>` : ""}
         <h3>Your notes on this manager</h3>
         <textarea id="mgr-note" placeholder="e.g. Loves Bills players, slow to respond, always counters…">${esc(t.manager_note)}</textarea>
         <button id="save-mgr-note" style="margin-top:6px">Save note</button>
@@ -596,6 +600,11 @@ async function viewTeam(rid) {
 }
 
 function wireTeam(t) {
+  // Rookie drafting grade (from the draft report), next to the manager's tags.
+  draftsData().then(D => {
+    const host = $("#team-dgrade"), r = (D.drafters.rookie || []).find(x => x.user_id === t.owner_id);
+    if (host && r && r.grade) host.innerHTML = `<a class="small" href="#/drafts/${t.roster_id}" ${tipAttr(HELP.draftGrade)}>Rookie drafting ${gradeBadge(r.grade)} <span class="muted">#${r.rank} of ${(D.drafters.rookie || []).filter(x => x.rank).length}</span></a>`;
+  }).catch(() => {});
   $("#team-switch").onchange = e => (location.hash = `#/team/${e.target.value}`);
   $("#window-set").onchange = async e => {
     await api("/api/window", { method: "POST", body: { user_id: t.owner_id, window: e.target.value || null } });
@@ -609,7 +618,8 @@ function wireTeam(t) {
 
 function tradeBlock(tx) {
   return `<div class="sugg">
-    <div class="row spread small"><b>${esc(tx.date)}</b><span class="muted">${tx.season} wk ${tx.week ?? "?"}${tx.winner ? ` · edge today: <b>${esc(tx.winner)}</b>` : ""}</span></div>
+    <div class="row spread small"><b>${esc(tx.date)}</b><span class="muted">${tx.season} wk ${tx.week ?? "?"}${tx.undone ? " · <span class=\"badge res-even\">Undone</span>"
+      : tx.winner ? ` · won on ${hint("total return", HELP.totalReturn)}: <b>${esc(tx.winner)}</b>${tx.edge_pct != null ? ` (+${Math.round(tx.edge_pct)}%)` : ""}` : " · even on total return"} · <a href="#/tree/${esc(tx.id)}">tree</a></span></div>
     <div class="sides" style="grid-template-columns:repeat(${tx.sides.length},1fr)">
       ${tx.sides.map(s => `<div><div class="side-h">${esc(s.manager)} gets · ${fmt(s.recv_value)}</div>
         ${s.received.map(a => `<div class="asset">${posBadge(a.pos)}<div class="name">${pName(a)}${a.age ? ` <span class="muted small">${a.age.toFixed(1)}y then</span>` : ""}</div><span class="val">${fmt(a.value)}</span></div>`).join("") || '<span class="muted">–</span>'}
@@ -1021,6 +1031,94 @@ function draftMarkers(D) {
     .map(d => ({ date: d.start, label: d.kind === "startup" ? "Startup draft" : `${d.season} rookie draft` }));
 }
 
+// A team's picks with value and production: draft day, points for them, points anywhere, now, total return.
+Object.assign(HELP, {
+  draftPts: "Fantasy points he scored in the drafting team's starting lineup, until they traded or dropped him.",
+  draftPtsAll: "Fantasy points he scored in any team's starting lineup in this league since the draft.",
+  draftTR: "Total return for the drafting team, as in Trade history: their points from him (converted to value at the going rate) plus his value now if they still have him, or his value when they traded or dropped him. Compared with his value on draft day.",
+});
+function draftPicksTable(picks, teams, opts = {}) {
+  if (!picks.length) return '<p class="muted">No picks.</p>';
+  if (opts.compact) return `<table data-nosort class="small"><thead><tr><th>Player</th><th class="num">Draft → now</th><th class="num">${hint("Return", HELP.draftTR)}</th></tr></thead>
+    <tbody>${picks.map(p => `<tr class="${p.on_roster ? "" : "muted-row"}"><td>${posBadge(p.pos)} ${pName(p)}<div class="muted">${p.round ? pickLabel(p, teams) : ""} · #${p.pick_no}${p.on_roster ? "" : " · gone"}</div></td>
+      <td class="num">${fmt(p.draft_value)} →<div><b>${fmt(p.now_value)}</b></div></td>
+      <td class="num">${fmt(p.total_return)} <span class="${signCls(p.tr_change)}">${p.tr_change > 0 ? "+" : ""}${fmt(p.tr_change)}</span><div class="muted">${fmt(p.points)} pts</div></td></tr>`).join("")}</tbody></table>`;
+  return `<div class="scroll"><table>
+    <thead><tr><th>Pick</th><th>Player</th>${opts.manager ? "<th>Drafted by</th>" : ""}<th class="num">Draft day</th>
+      <th class="num">${hint("Pts for them", HELP.draftPts)}</th><th class="num">${hint("Pts total", HELP.draftPtsAll)}</th>
+      <th class="num">Value now</th><th class="num">${hint("Total return", HELP.draftTR)}</th><th class="num">${hint("Vs. league", HELP.vsLeague)}</th><th>Status</th></tr></thead>
+    <tbody>${picks.map(p => `<tr class="${p.on_roster ? "" : "muted-row"}">
+      <td class="num" data-sort="${p.pick_no}">${p.round ? `${pickLabel(p, teams)}<div class="muted small">#${p.pick_no}${opts.draft && p.draft ? ` · ${esc(p.draft.replace(" draft", ""))}` : ""}</div>` : `#${p.pick_no}`}</td>
+      <td>${posBadge(p.pos)} <b>${pName(p)}</b></td>${opts.manager ? `<td><a href="#/drafts/${p.roster_id}">${esc(p.manager)}</a></td>` : ""}
+      <td class="num" data-sort="${p.draft_value}">${fmt(p.draft_value)}</td>
+      <td class="num" data-sort="${p.points}">${p.points ? fmt(p.points) : '<span class="muted">0</span>'}</td>
+      <td class="num" data-sort="${p.points_all}">${p.points_all ? fmt(p.points_all) : '<span class="muted">0</span>'}</td>
+      <td class="num" data-sort="${p.now_value}">${fmt(p.now_value)}</td>
+      <td class="num" data-sort="${p.tr_change}">${fmt(p.total_return)} <span class="small ${signCls(p.tr_change)}">${p.tr_change > 0 ? "+" : ""}${fmt(p.tr_change)}</span></td>
+      <td class="num" data-sort="${p.vs_league}"><span class="${signCls(p.vs_league)}">${p.vs_league > 0 ? "+" : ""}${fmt(p.vs_league)}</span></td>
+      <td class="small">${p.on_roster ? '<span class="badge w-contend">On roster</span>' : esc(p.status || "")}</td></tr>`).join("")}</tbody></table></div>`;
+}
+
+Object.assign(HELP, {
+  vsLeague: "Return vs. the league: each pick's total return minus what the league's picks in the same draft and round returned for the same draft-day value, as a % of draft capital. Market swings that hit every team (a class aging, the market moving) cancel out, so drafts and drafters compare fairly. Positive = got more out of their picks than the league did.",
+  drafterRank: "Drafters ranked by return vs. the league, scaled by picks ÷ (picks + 20) so a short record counts less (20 picks counts half). Rookie and startup drafts are ranked separately: a startup draft is a different exercise, so a drafter's grade comes from rookie drafts only. Credited to whoever made each pick, so a manager who took over a team doesn't inherit its old drafts. Fewer than 3 picks: listed, not ranked.",
+  draftGrade: "Rookie drafting grade, from return vs. the league on rookie picks after the short-record adjustment: A +7 or better, B +3, C within 3 either way, D −3 to −7, F below. A short record drifts toward a C, so a couple of lucky picks don't earn an A. Startup drafts don't count toward it.",
+  hitRate: "Picks that returned at least their draft-day value (total return ≥ value on draft day).",
+  bustRate: "Picks that returned less than half their draft-day value.",
+});
+state.dr.kind = state.dr.kind === "startup" ? "startup" : "rookie";
+const DR_KINDS = [["rookie", "Rookie drafts"], ["startup", "Startup drafts"]];
+const gradeBadge = g => g ? `<span class="grade grade-${g}">${g}</span>` : '<span class="muted small" title="Fewer than 3 picks">–</span>';
+const pctSigned = v => `<span class="${signCls(v)}">${v > 0 ? "+" : ""}${(+v).toFixed(1)}%</span>`;
+function drafterTable(D, kind) {
+  const rows = D.drafters[kind] || [];
+  const rosterOf = Object.fromEntries(Object.entries(D.owners || {}).map(([rid, uid]) => [uid, +rid]));
+  if (!rows.length) return '<p class="muted">No picks of this kind.</p>';
+  return `<div class="scroll"><table>
+    <thead><tr><th class="num">${hint("Rank", HELP.drafterRank)}</th>${kind === "rookie" ? `<th>${hint("Grade", HELP.draftGrade)}</th>` : ""}<th>Drafter</th><th class="num">Drafts</th><th class="num">Picks</th><th class="num">Capital</th>
+      <th class="num">${hint("Total return", HELP.draftTR)}</th><th class="num">${hint("Vs. league", HELP.vsLeague)}</th>
+      <th class="num">Beat league</th><th class="num">${hint("Hit", HELP.hitRate)}</th><th class="num">${hint("Bust", HELP.bustRate)}</th><th>Best pick</th></tr></thead>
+    <tbody>${rows.map(r => { const rid = rosterOf[r.user_id];
+      return `<tr class="${rid != null ? "click" : ""} ${r.user_id === D.me_user ? "me" : ""}" ${rid != null ? `onclick="location.hash='#/drafts/${rid}'"` : ""}>
+      <td class="num" data-sort="${r.rank ?? 999}">${r.rank ?? '<span class="muted small">–</span>'}</td>${kind === "rookie" ? `<td data-sort="${r.score ?? -99}">${gradeBadge(r.grade)}</td>` : ""}
+      <td><b>${esc(r.manager)}</b>${r.current ? "" : ' <span class="badge res-even">former</span>'}</td>
+      <td class="num">${r.drafts}</td><td class="num">${r.n}</td><td class="num">${fmt(r.capital)}</td>
+      <td class="num" data-sort="${r.return_pct}">${pctSigned(r.return_pct)}</td>
+      <td class="num" data-sort="${r.vs_league_pct}"><b>${pctSigned(r.vs_league_pct)}</b></td>
+      <td class="num">${r.beat_rate}%</td><td class="num">${r.hit_rate}%</td><td class="num">${r.bust_rate}%</td>
+      <td class="small">${r.best[0] ? `${posBadge(r.best[0].pos)} ${pName(r.best[0])} <span class="delta-pos">+${fmt(r.best[0].vs_league)}</span>` : ""}</td></tr>`; }).join("")}</tbody></table></div>`;
+}
+function drafterProfile(D, uid) {
+  const block = (kind, rows) => {
+    const r = rows.find(x => x.user_id === uid);
+    if (!r) return null;
+    const ranked = rows.filter(x => x.rank).length;
+    const roundName = x => x.kind === "rookie" ? `Round ${x.round}` : `Rounds ${x.round}`;
+    const pickList = xs => xs.map(p => `<div class="asset">${posBadge(p.pos)}<div class="name">${pName(p)} <span class="muted small">${esc(p.draft)} · #${p.pick_no}</span></div>
+      <span class="val ${signCls(p.vs_league)}">${p.vs_league > 0 ? "+" : ""}${fmt(p.vs_league)}</span></div>`).join("");
+    return { r, html: `<div class="tiles" style="margin:6px 0 10px">
+        ${kind === "rookie" ? `<div class="tile"><div class="k">${hint("Rookie drafting grade", HELP.draftGrade)}</div><div class="v">${gradeBadge(r.grade)}</div><div class="d muted">${r.grade ? `#${r.rank} of ${ranked} in the league` : "fewer than 3 rookie picks"}</div></div>`
+          : `<div class="tile"><div class="k">${hint("Startup rank", HELP.drafterRank)}</div><div class="v">${r.rank ? `#${r.rank}` : "–"}<span class="muted small"> of ${ranked}</span></div><div class="d muted">${r.n} picks</div></div>`}
+        <div class="tile"><div class="k">${hint("Vs. league", HELP.vsLeague)}</div><div class="v">${pctSigned(r.vs_league_pct)}</div><div class="d muted">${r.drafts} draft${r.drafts === 1 ? "" : "s"} · ${r.n} picks · total return ${pctSigned(r.return_pct)}</div></div>
+        <div class="tile"><div class="k">Beat the league</div><div class="v">${r.beat_rate}%</div><div class="d muted">of picks</div></div>
+        <div class="tile"><div class="k">${hint("Hits / busts", HELP.hitRate + " " + HELP.bustRate)}</div><div class="v">${r.hit_rate}% / ${r.bust_rate}%</div><div class="d muted">${fmt(r.points)} points for them</div></div>
+      </div>
+      ${r.notes.length ? `<ul class="notes">${r.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+      <div class="grid g2" style="margin-top:8px">
+        <div><h3>By position</h3><table data-nosort><thead><tr><th>Pos</th><th class="num">Picks</th><th class="num">Share of capital</th><th class="num">Vs. league</th></tr></thead>
+          <tbody>${Object.entries(r.by_pos).map(([p, x]) => `<tr><td>${posBadge(p)}</td><td class="num">${x.n}</td><td class="num">${x.share}%</td><td class="num">${pctSigned(x.vs_league_pct)}</td></tr>`).join("")}</tbody></table></div>
+        <div><h3>By round</h3><table data-nosort><thead><tr><th>Round</th><th class="num">Picks</th><th class="num">Hit</th><th class="num">Vs. league</th></tr></thead>
+          <tbody>${r.by_round.map(x => `<tr><td>${roundName(x)}</td><td class="num">${x.n}</td><td class="num">${x.hit_rate}%</td><td class="num">${pctSigned(x.vs_league_pct)}</td></tr>`).join("")}</tbody></table></div>
+        <div><h3>Best picks</h3>${pickList(r.best)}</div>
+        <div><h3>Worst picks</h3>${pickList(r.worst)}</div>
+      </div>` };
+  };
+  const rookie = block("rookie", D.drafters.rookie || []), startup = block("startup", D.drafters.startup || []);
+  if (!rookie && !startup) return `<p class="muted">This manager hasn't made a pick in the league's drafts yet.</p>`;
+  return `<h3>Rookie drafts</h3>${rookie ? rookie.html : '<p class="muted">No rookie picks yet.</p>'}
+    ${startup ? `<details class="tableview" style="margin-top:12px"><summary>Startup draft (graded separately)</summary>${startup.html}</details>` : ""}`;
+}
+
 async function viewDrafts() {
   const D = await draftsData();
   const dr = state.dr;
@@ -1029,8 +1127,16 @@ async function viewDrafts() {
   const teams = D.teams.filter(t => t.drafts[key]);
   const picks = D.picks.filter(p => key === "all" || p.draft_id === key);
   const byChange = [...picks].sort((a, b) => b.change - a.change);
-  setTimeout(() => drawDraftsCharts(D), 0);
-  const rows = [...teams].sort((a, b) => b.drafts[key].change_pct - a.drafts[key].change_pct);
+  setTimeout(() => {
+    drawDraftsCharts(D); drawTeamPicks(D, key);
+    $$("[data-drkind]").forEach(b => b.onclick = () => {
+      state.dr.kind = b.dataset.drkind;
+      $$("[data-drkind]").forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", x === b); });
+      $("#dr-rank").innerHTML = drafterTable(D, state.dr.kind);
+      makeSortable($("#dr-rank"));
+    });
+  }, 0);
+  const rows = [...teams].sort((a, b) => (b.drafts[key].vs_league_pct ?? b.drafts[key].change_pct) - (a.drafts[key].vs_league_pct ?? a.drafts[key].change_pct));
   const pickHead = `<thead><tr><th></th><th>Player</th><th>Drafted by</th><th class="num">Draft day</th><th class="num">Now</th><th class="num">Change</th><th>Trend</th></tr></thead>`;
   const pickLine = p => `<tr><td>${posBadge(p.pos)}</td><td><b>${pName(p)}</b><div class="muted small">${esc(p.draft)} · ${pickLabel(p, D.teams.length)} (#${p.pick_no})</div></td>
     <td><a href="#/drafts/${p.roster_id}">${esc(p.manager)}</a></td><td class="num">${fmt(p.draft_value)}</td><td class="num">${fmt(p.now_value)}</td>
@@ -1062,16 +1168,28 @@ async function viewDrafts() {
   </div>
   <div class="card"><h2>Draft scorecard</h2><div class="scroll"><table>
     <thead><tr><th>Team</th><th class="num">Picks</th><th class="num">Draft-day value</th><th class="num">Value now</th><th class="num">Change</th>
+      <th class="num">${hint("Total return", HELP.draftTR)}</th><th class="num">${hint("Vs. league", HELP.vsLeague)}</th><th class="num">${hint("Pts for them", HELP.draftPts)}</th>
       <th class="num">Still on roster</th><th class="num">Still in league</th><th class="num">Value still on roster</th><th>Best riser</th><th>Biggest faller</th></tr></thead>
     <tbody>${rows.map(t => { const d = t.drafts[key];
       return `<tr class="click ${t.roster_id === D.me ? "me" : ""}" onclick="location.hash='#/drafts/${t.roster_id}'">
         <td><b>${esc(t.manager)}</b></td><td class="num">${d.n}</td><td class="num">${fmt(d.draft_value)}</td><td class="num">${fmt(d.now_value)}</td>
-        <td class="num">${pctTxt(d.change_pct)}</td><td class="num">${d.retained_pct}% <span class="muted small">(${d.retained}/${d.n})</span></td>
+        <td class="num">${pctTxt(d.change_pct)}</td><td class="num" data-sort="${d.tr_change_pct}">${pctTxt(d.tr_change_pct)}</td>
+        <td class="num" data-sort="${d.vs_league_pct}"><b>${pctSigned(d.vs_league_pct)}</b></td><td class="num">${fmt(d.points)}</td>
+        <td class="num">${d.retained_pct}% <span class="muted small">(${d.retained}/${d.n})</span></td>
         <td class="num">${Math.round(d.in_league / d.n * 100)}%</td><td class="num">${fmt(d.retained_value)}</td>
         <td>${posBadge(d.best.pos)} ${pName(d.best)} <span class="delta-pos small">+${fmt(d.best.change)}</span></td>
         <td>${posBadge(d.worst.pos)} ${pName(d.worst)} <span class="delta-neg small">${fmt(d.worst.change)}</span></td></tr>`; }).join("")}</tbody>
   </table></div>
   <p class="muted small">Still on roster = drafted players the drafting team still owns. Still in league = rostered by anyone.</p></div>
+  <div class="card"><div class="row spread"><h2>${hint("Drafter rankings", HELP.drafterRank)}</h2>
+      <span class="seg" role="group" aria-label="Drafts">${DR_KINDS.map(([k, l]) => `<button class="${state.dr.kind === k ? "on" : ""}" data-drkind="${k}" aria-pressed="${state.dr.kind === k}">${l}</button>`).join("")}</span></div>
+    <p class="muted small">Who gets the most out of their picks: total return (points for them plus value kept or cashed out) against what the league's picks in the same draft and rounds returned. Rookie and startup drafts are ranked separately, and the drafting grade comes from rookie drafts. Click a drafter for their profile.</p>
+    <div id="dr-rank">${drafterTable(D, state.dr.kind)}</div></div>
+  <div class="card"><div class="row spread"><h2>Draft picks by team</h2>
+      <label class="field">Team <select id="dr-team">${[...D.teams].sort((a, b) => a.manager.localeCompare(b.manager)).map(t =>
+        `<option value="${t.roster_id}" ${t.roster_id === (state.dr.team ?? D.me ?? D.teams[0].roster_id) ? "selected" : ""}>${esc(t.manager)}</option>`).join("")}</select></label></div>
+    <p class="muted small">Every player the team drafted${key === "all" ? "" : " in this draft"}, with his value on draft day, the points he's scored (for them, and in anyone's lineup since), his value now, and the total return for them. Click a column to sort. <a id="dr-team-link" href="#/drafts/${state.dr.team ?? D.me ?? D.teams[0].roster_id}">Full draft report →</a></p>
+    <div id="dr-team-table"></div></div>
   <div class="grid g2">
     <div class="card"><h2>Biggest risers</h2><table>${pickHead}<tbody>${byChange.slice(0, 10).map(pickLine).join("")}</tbody></table></div>
     <div class="card"><h2>Biggest fallers</h2><table>${pickHead}<tbody>${byChange.slice(-10).reverse().map(pickLine).join("")}</tbody></table></div>
@@ -1085,6 +1203,22 @@ async function viewDrafts() {
       <tbody>${D.construction.map(c => `<tr><td>${esc(c.manager)}</td>${SRC_KEYS.map(k => `<td class="num">${c.value_pct[k]}% <span class="muted small">(${c.counts[k]} pl.)</span></td>`).join("")}</tr>`).join("")}</tbody>
     </table></div></details>
   </div>`;
+}
+
+function drawTeamPicks(D, key) {
+  const sel = $("#dr-team"), host = $("#dr-team-table");
+  if (!sel || !host) return;
+  const draw = () => {
+    const rid = +sel.value;
+    state.dr.team = rid;
+    $("#dr-team-link").href = `#/drafts/${rid}`;
+    const picks = D.picks.filter(p => p.roster_id === rid && (key === "all" || p.draft_id === key))
+      .sort((a, b) => a.draft.localeCompare(b.draft) || a.pick_no - b.pick_no);
+    host.innerHTML = draftPicksTable(picks, D.teams.length, { draft: key === "all" });
+    makeSortable(host);
+  };
+  sel.onchange = draw;
+  draw();
 }
 
 function drawDraftsCharts(D) {
@@ -1131,7 +1265,8 @@ async function viewDraftTeam(rid) {
   const key = team.drafts[state.dr.draft] ? state.dr.draft : "all";
   const d = team.drafts[key];
   const picks = D.picks.filter(p => p.roster_id === rid && (key === "all" || p.draft_id === key)).sort((a, b) => a.pick_no - b.pick_no || a.draft.localeCompare(b.draft));
-  const rank = [...D.teams.filter(t => t.drafts[key])].sort((a, b) => b.drafts[key].change_pct - a.drafts[key].change_pct).findIndex(t => t.roster_id === rid) + 1;
+  const rank = [...D.teams.filter(t => t.drafts[key])].sort((a, b) => (b.drafts[key].vs_league_pct ?? 0) - (a.drafts[key].vs_league_pct ?? 0)).findIndex(t => t.roster_id === rid) + 1;
+  const owner = (D.owners || {})[rid];
   const cons = D.construction.find(c => c.roster_id === rid);
   setTimeout(() => drawDraftTeam(D, team, key), 0);
   const draftTiles = D.drafts.filter(x => team.drafts[x.id]).map(x => { const s = team.drafts[x.id];
@@ -1149,19 +1284,24 @@ async function viewDraftTeam(rid) {
     ${draftTiles}
     <div class="tile"><div class="k">Still on roster</div><div class="v">${d.retained_pct}%</div><div class="d muted">${d.retained} of ${d.n} picks · ${Math.round(d.in_league / d.n * 100)}% still in the league</div></div>
     <div class="tile"><div class="k">Value still on roster</div><div class="v">${compact(d.retained_value)}</div><div class="d muted">of ${compact(d.now_value)} drafted value</div></div>
-    <div class="tile"><div class="k">League rank (value change)</div><div class="v">${rank} of ${D.teams.filter(t => t.drafts[key]).length}</div><div class="d muted">${esc(key === "all" ? "all drafts" : D.drafts.find(x => x.id === key).label)}</div></div>
+    <div class="tile"><div class="k">${hint("Class rank (vs. league)", HELP.vsLeague)}</div><div class="v">${rank} of ${D.teams.filter(t => t.drafts[key]).length}</div><div class="d muted">${esc(key === "all" ? "all drafts" : D.drafts.find(x => x.id === key).label)}</div></div>
   </div></div>
+  <div class="card"><h2>${hint(`Drafter profile: ${esc(team.manager)}`, HELP.drafterRank)}</h2>
+    <p class="muted small">Every pick ${esc(team.manager)} has made in this league (including for teams they ran before), graded against the league's picks in the same draft and rounds. The grade comes from rookie drafts; the startup draft is shown separately.</p>
+    ${drafterProfile(D, owner)}</div>
   <div class="card"><h2>Draft class value over time</h2>
     <div id="dt-legend"></div><div id="dt-line"></div>
     <p class="muted small">${state.dr.measure === "index" ? "Index = current value of the players drafted so far ÷ their draft-day value × 100." : "Sum of the value of every player this team drafted, whether or not still rostered."} The league median is the middle team at each date.</p>
   </div>
   <div class="card"><h2>Picks</h2><div class="scroll"><table>
-    <thead><tr><th>Pick</th><th></th><th>Player</th><th>Drafted</th><th class="num">Draft-day value</th><th class="num">Now</th><th class="num">Change</th><th>Value over time</th><th>Status</th></tr></thead>
+    <thead><tr><th>Pick</th><th></th><th>Player</th><th>Drafted</th><th class="num">Draft-day value</th><th class="num">${hint("Pts for them", HELP.draftPts)}</th><th class="num">${hint("Pts total", HELP.draftPtsAll)}</th>
+      <th class="num">Now</th><th class="num">Change</th><th class="num">${hint("Total return", HELP.draftTR)}</th><th>Value over time</th><th>Status</th></tr></thead>
     <tbody>${picks.map(p => `<tr>
       <td class="num">${pickLabel(p, D.teams.length)}<div class="muted small">#${p.pick_no}${key === "all" ? " · " + (p.kind === "startup" ? "SU" : p.draft.slice(0, 4)) : ""}</div></td>
       <td>${posBadge(p.pos)}</td><td><b>${pName(p)}</b></td><td class="small">${p.date}</td>
-      <td class="num">${fmt(p.draft_value)}</td><td class="num">${fmt(p.now_value)}</td>
+      <td class="num">${fmt(p.draft_value)}</td><td class="num">${fmt(p.points)}</td><td class="num">${fmt(p.points_all)}</td><td class="num">${fmt(p.now_value)}</td>
       <td class="num ${signCls(p.change)}">${p.change > 0 ? "+" : ""}${fmt(p.change)}</td>
+      <td class="num" data-sort="${p.tr_change}">${fmt(p.total_return)} <span class="small ${signCls(p.tr_change)}">${p.tr_change > 0 ? "+" : ""}${fmt(p.tr_change)}</span></td>
       <td>${sparkline(p.history)}</td>
       <td class="small">${p.on_roster ? '<span class="badge w-contend">On roster</span>' : esc(p.status)}</td></tr>`).join("")}</tbody>
   </table></div></div>
@@ -1780,12 +1920,12 @@ const pts2 = n => Number(n).toFixed(2);
 const wk = x => `${x.season} wk ${x.week}${x.playoffs ? " (playoffs)" : ""}`;
 // One record: the holder big, runners-up below. row(x) -> [holderHtml, valueHtml, detailHtml].
 // expand(x), if given, returns details HTML shown when an entry is expanded.
-function recordCard(title, help, rows, row, me, expand) {
+function recordCard(title, help, rows, row, me, expand, expandLabel = "Show trade") {
   if (!rows || !rows.length) return "";
   const [top, ...rest] = rows;
   const [h, v, d] = row(top);
   const mine = x => x.manager === me || x.winner === me || x.loser === me || x.champion === me;
-  const more = x => expand ? `<details class="rec-more"><summary>Show trade</summary>${expand(x)}</details>` : "";
+  const more = x => expand ? `<details class="rec-more"><summary>${expandLabel}</summary>${expand(x)}</details>` : "";
   return `<div class="card record">
     <div class="k">${help ? hint(esc(title), help) : esc(title)}</div>
     <div class="row spread"><div class="holder ${mine(top) ? "mine" : ""}">${h}</div><div class="v">${v}</div></div>
@@ -1811,7 +1951,7 @@ Object.assign(HELP, {
   finals: "Appearances in the championship game.",
   allTimeRecord: "Regular-season games only, across every season in the league's history (including linked leagues before a restart).",
   franchisePlayer: "Most fantasy points one player scored in one manager's starting lineup, summed across every season.",
-  classChange: "Value now of every player the team drafted in that class vs. their value on draft day, in %. Startup and rookie drafts are ranked separately.",
+  classChange: "Return vs. the league: the class's total return (points for the team plus value kept or cashed out) against what the league's picks in the same draft and rounds returned, as a % of the class's draft capital. Startup and rookie drafts are ranked separately.",
   swing: "How far the trade moved: the gap for the side ahead at the time plus the total-return gap for the side that ended up winning.",
 });
 
@@ -1822,17 +1962,27 @@ async function viewRecords() {
   const early = c => c.early ? ` <span class="badge res-even" ${tipAttr(`Value history starts ${R.value_history_start}, so this class is measured from then, not from draft day.`)}>since ${esc(R.value_history_start)}</span>` : "";
   const tradeRow = x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`,
     `${esc(x.date)} · ${x.pct.toFixed(0)}% of the deal`];
-  const classRow = x => [`<b>${esc(x.manager)}</b>${early(x)}`, `${x.change_pct > 0 ? "+" : ""}${x.change_pct.toFixed(1)}%`,
-    `${esc(x.draft)} · ${x.n} picks · ${fmt(x.draft_value)} → ${fmt(x.now_value)}${x.best ? ` · best: ${pName(x.best)}` : ""}`];
+  const classPicks = x => !x.picks ? `<p class="small muted">The server is running an older version that doesn't send the picks. Restart it (stop it and run <code>.\\run.ps1</code> again), then reload this page.</p>`
+    : `${draftPicksTable(x.picks, ov.teams.length, { compact: true })}
+    <p class="small muted">${x.points != null ? `${fmt(x.points)} points for them · total return ${fmt(x.total_return)} (${pctTxt(x.tr_change_pct)} vs. draft day) · ` : ""}<a href="#/drafts">Past drafts</a></p>`;
+  const classRow = x => { const v = x.vs_league_pct ?? x.change_pct;
+    return [`<b>${esc(x.manager)}</b>${early(x)}`, `${v > 0 ? "+" : ""}${v.toFixed(1)}%`,
+      `${esc(x.draft)} · ${x.n} picks · ${x.vs_league_pct != null ? "vs. the league" : `${fmt(x.draft_value)} → ${fmt(x.now_value)}`}${x.best ? ` · best: ${pName(x.best)}` : ""}`]; };
+  const drafterRow = x => [`${gradeBadge(x.grade)} <b>${esc(x.manager)}</b>${x.current ? "" : ' <span class="badge res-even">former</span>'}`, `${x.vs_league_pct > 0 ? "+" : ""}${x.vs_league_pct.toFixed(1)}%`,
+    `#${x.rank} · ${x.n} rookie picks in ${x.drafts} draft${x.drafts === 1 ? "" : "s"} · hit ${x.hit_rate}% · bust ${x.bust_rate}%`];
+  const drafterMore = x => `${x.notes.length ? `<ul class="notes">${x.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+    <div class="small"><b>Best:</b> ${x.best.map(p => `${pName(p)} <span class="delta-pos">+${fmt(p.vs_league)}</span>`).join(", ")}</div>
+    <div class="small"><b>Worst:</b> ${x.worst.map(p => `${pName(p)} <span class="delta-neg">${fmt(p.vs_league)}</span>`).join(", ")}</div>
+    <p class="small muted"><a href="#/drafts">Drafter rankings →</a></p>`;
   const pickRow = x => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, signed(x.change), `${esc(x.manager)} · ${esc(x.draft)} ${esc(x.pick)} · ${fmt(x.draft_value)} → ${fmt(x.now_value)}`];
   const wvRow = (x, v) => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, v, `${esc(x.manager)} · ${esc(x.date)} · ${x.type === "claim" ? `claim $${x.bid}` : "free agent"} · ${esc(x.outcome)}`];
   const section = (title, cards) => { const body = cards.join(""); return body ? `<h2 class="sec">${title}</h2><div class="grid g3">${body}</div>` : ""; };
   // Biggest fleece, by the metric picked in its dropdown (peak gap by default).
   const FLEECE = {
-    peak: { label: "Biggest peak gap", help: HELP.peakFleece, rows: T.peak,
-      row: x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`, `${esc(x.date)} · peaked ${esc(x.peak_gap.date)} at ${x.pct.toFixed(0)}% of the deal`] },
     total: { label: "Total return", help: HELP.totalReturn, rows: T.total,
       row: x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`, `${esc(x.date)} · ${x.pct.toFixed(0)}% of the deal on total return`] },
+    peak: { label: "Biggest peak gap", help: HELP.peakFleece, rows: T.peak,
+      row: x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`, `${esc(x.date)} · peaked ${esc(x.peak_gap.date)} at ${x.pct.toFixed(0)}% of the deal`] },
     then: { label: "Gap at time of trade", help: HELP.atTime, rows: T.then, row: tradeRow },
     now: { label: "Gap today", help: HELP.today, rows: T.now,
       row: x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, `+${fmt(x.gap)}`, `${esc(x.date)} · ${x.pct.toFixed(0)}% of the deal today`] },
@@ -1852,7 +2002,7 @@ async function viewRecords() {
     host.innerHTML = fleeceCard(m);
     $("#rec-fleece-metric").onchange = e => { state.fleeceMetric = e.target.value; drawFleece(e.target.value); };
   };
-  setTimeout(() => drawFleece(state.fleeceMetric || "peak"), 0);
+  setTimeout(() => drawFleece(state.fleeceMetric || "total"), 0);
   return `<div class="card"><h1>Record book</h1>
     <p class="muted">All-time records across ${R.seasons.length} season${R.seasons.length === 1 ? "" : "s"} (${[...R.seasons].sort().join(", ")}) and ${fmt(R.n_games)} games.
       Each team is credited to whoever managed it that season. Your entries are highlighted.
@@ -1883,15 +2033,17 @@ async function viewRecords() {
     recordCard("Franchise player", HELP.franchisePlayer, P.franchise, x => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, fmt(x.points), `for ${esc(x.manager)} · ${x.starts} starts`], me),
   ])}
   ${section("Trades", [
-    `<div id="rec-fleece" style="display:contents">${fleeceCard(state.fleeceMetric || "peak")}</div>`,
+    `<div id="rec-fleece" style="display:contents">${fleeceCard(state.fleeceMetric || "total")}</div>`,
     recordCard("Biggest reversal", HELP.swing, T.flips, x => [`<b>${esc(x.winner)}</b> over ${esc(x.loser || "")}`, fmt(x.swing),
       `${esc(x.date)} · ${esc(x.then_leader)} was ahead at the time; ${esc(x.winner)} won on total return by ${fmt(x.gap)}`], me, tradeAssetsHTML),
   ])}
   ${section("Drafts", [
-    recordCard("Best rookie draft class", HELP.classChange, D.best_rookie, classRow, me),
-    recordCard("Worst rookie draft class", HELP.classChange, D.worst_rookie, classRow, me),
-    recordCard("Best startup draft", HELP.classChange, D.best_startup, classRow, me),
-    recordCard("Worst startup draft", HELP.classChange, D.worst_startup, classRow, me),
+    recordCard("Best rookie drafter", HELP.draftGrade, D.best_drafters, drafterRow, me, drafterMore, "Show profile"),
+    recordCard("Worst rookie drafter", HELP.draftGrade, D.worst_drafters, drafterRow, me, drafterMore, "Show profile"),
+    recordCard("Best rookie draft class", HELP.classChange, D.best_rookie, classRow, me, classPicks, "Show draft"),
+    recordCard("Worst rookie draft class", HELP.classChange, D.worst_rookie, classRow, me, classPicks, "Show draft"),
+    recordCard("Best startup draft", HELP.classChange, D.best_startup, classRow, me, classPicks, "Show draft"),
+    recordCard("Worst startup draft", HELP.classChange, D.worst_startup, classRow, me, classPicks, "Show draft"),
     recordCard("Biggest draft steal", "Largest value gain since the pick was made.", D.steals, pickRow, me),
     recordCard("Biggest draft bust", "Largest value loss since the pick was made.", D.busts, pickRow, me),
   ])}

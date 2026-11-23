@@ -186,7 +186,7 @@ def analyze(lg, season: int) -> dict | None:
         t.update(moves=adds.get(uid, 0), faab=faab.get(uid, 0))
 
     # ---- trades (graded by today's values)
-    tr = [t for t in retro.analyze(lg)["trades"] if str(t["season"]) == str(season) and not t["undone"]]
+    tr = [t for t in retro.get(lg)["trades"] if str(t["season"]) == str(season) and not t["undone"]]
     trade_rows = []
     for t in tr:
         lead = t["total"]["leader"]
