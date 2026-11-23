@@ -5,6 +5,10 @@ what the league actually rewards (superflex QB scoring, TE premium and so on). P
 Sleeper's for that week, also in league scoring. A week without a stat line is a bye when his
 team didn't play, otherwise a missed game (Sleeper marks inactive players as active, so injuries
 and healthy scratches look the same).
+
+The hover card adds earlier seasons from Sleeper's season totals: one download per season
+instead of eighteen, and the same points, because league scoring is a straight sum of stats
+times their weights (per-game bonuses arrive as counted stats too).
 """
 from __future__ import annotations
 
@@ -98,3 +102,66 @@ def player(lg, pid: str, S: dict) -> dict | None:
         "snap_pct": round(100 * totals["off_snp"] / totals["tm_off_snp"]) if totals["tm_off_snp"] else None,
         "line": stat_line(pos, totals), "per_game": {k: round(totals[k] / gp, 1) for k in ("pass_att", "pass_yd", "rush_att", "rush_yd", "rec_tgt", "rec", "rec_yd") if gp and totals[k]},
     }
+
+
+# ---------------------------------------------------------------- hover cards
+SEASON_URL = "https://api.sleeper.com/stats/nfl/{season}?season_type=regular" + "".join(f"&position[]={p}" for p in POS)
+NOT_STATS = ("pos_rank_", "rank_", "pts_")  # Sleeper's own ranks and standard-format points
+
+
+def season_totals(season: int) -> dict:
+    """player_id -> {team, stats} with whole regular-season totals, in one download. A finished
+    season never changes, so it's cached for good."""
+    past = season < int(sleeper.nfl_state().get("season") or 0)
+
+    def fetch():
+        rows = lineup._http.get(SEASON_URL.format(season=season)).json() or []
+        return {r["player_id"]: {"team": r.get("team"), "stats": {k: v for k, v in (r.get("stats") or {}).items()
+                                                                   if isinstance(v, (int, float)) and not k.startswith(NOT_STATS)}}
+                for r in rows if r.get("player_id") and (r.get("stats") or {}).get("gp")}
+    return cached(f"seasontot:{season}", None if past else 6 * 3600, fetch)
+
+
+def seasons(lg, season: int) -> dict:
+    """pid -> his season in this league's scoring: games, points, per game, a box-score line and
+    positional finishes (per game only among players with half the season's games)."""
+    sc = lg.info.get("scoring_settings") or {}
+    pos_of = lambda q: (lg.players_db.get(q) or {}).get("position")
+    rows, by = {}, defaultdict(list)
+    for pid, r in season_totals(season).items():
+        pos = pos_of(pid)
+        if pos not in POS:
+            continue
+        st, gp = r["stats"], int(r["stats"]["gp"])
+        pts = lineup.score(st, sc)
+        rows[pid] = {"season": season, "team": r["team"], "gp": gp, "pts": round(pts, 1), "ppg": round(pts / gp, 1),
+                     "line": stat_line(pos, st), "_ppg": pts / gp}
+        by[pos].append(pid)
+    min_g = max(1, len(opportunity.weeks_done(season)) // 2)
+    for pids in by.values():
+        for i, pid in enumerate(sorted(pids, key=lambda q: -rows[q]["pts"])):
+            rows[pid]["pts_rank"] = i + 1
+        for i, pid in enumerate(sorted((q for q in pids if rows[q]["gp"] >= min_g), key=lambda q: -rows[q]["_ppg"])):
+            rows[pid]["ppg_rank"] = i + 1
+    return rows
+
+
+def card(lg, pid: str, S: dict, past: list[tuple[int, dict]]) -> dict:
+    """The hover card's stats: his last five weeks of this season (from build()) and up to three
+    seasons, newest first. Seasons before his first game are left off; a season he missed after
+    that shows as zero games."""
+    me = player(lg, pid, S)
+    recent, rows = [], []
+    if me:
+        recent = [{k: g.get(k) for k in ("week", "status", "opp", "pts", "rank", "line")} for g in me["games"][-5:]][::-1]
+        team = next((g["team"] for g in reversed(me["games"]) if g["status"] == "played"), None)
+        rows.append({"season": me["season"], "team": team, "gp": me["gp"], "pts": me["pts"], "ppg": me["ppg"],
+                     "pts_rank": me["pts_rank"], "ppg_rank": me["ppg_rank"], "line": me["line"],
+                     "in_progress": me["weeks"] < 18})
+    else:
+        rows.append({"season": S["season"], "gp": 0, "in_progress": len(S["weeks"]) < 18})
+    for season, R in past:
+        rows.append({k: v for k, v in R[pid].items() if not k.startswith("_")} if pid in R else {"season": season, "gp": 0})
+    while rows and not rows[-1]["gp"]:
+        rows.pop()
+    return {"season": S["season"], "recent": recent, "seasons": rows}

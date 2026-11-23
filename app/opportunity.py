@@ -213,6 +213,64 @@ def contract_end(c: dict, season: int) -> tuple[int | None, dict | None]:
     return best[1], best[2]
 
 
+DEAL = {"Drafted": "Rookie deal", "UDFA": "Undrafted rookie deal", "Extension": "Extension", "UFA": "Free-agent deal",
+        "SFA": "Free-agent deal", "RFA": "Restricted free-agent tender", "ERFA": "Exclusive-rights tender",
+        "Franchise": "Franchise tag", "Practice": "Practice-squad deal", "Other": "Contract"}
+
+
+def deal_name(h: dict) -> str:
+    """Plain words for an OverTheCap contract type. A multi-year "Franchise" contract is the
+    long-term deal signed after a tag."""
+    if h.get("type") == "Franchise" and (h.get("yrs") or 1) > 1:
+        return "Long-term deal after the franchise tag"
+    return DEAL.get(h.get("type"), h.get("type") or "Contract")
+
+
+def contract_view(c: dict, season: int, years_exp: int | None, leave: dict | None) -> dict:
+    """The player page's contract card: the deal in force and when it ends, what he becomes then,
+    its money, the cap table from this season to the end (with dead money and savings if he's cut
+    before each later season), the odds he's elsewhere next season, and every deal he's signed.
+
+    Free agency follows his NFL seasons when the deal ends: four or more and he's unrestricted,
+    three and his team can match offers (restricted), fewer and only his team can sign him
+    (exclusive rights). A first-round pick's four-year rookie deal has a fifth-year team option."""
+    end, h = contract_end(c, season)
+    status = None
+    if end is not None and end < season:
+        status = {"kind": "expired", "year": end + 1, "text": f"His last contract ended after {end}."}
+    elif end is not None:
+        accrued = (years_exp or 0) + (end - season) + 1
+        if h and h["type"] == "Drafted" and c.get("draft_round") == 1 and h.get("yrs") == 4:
+            status = {"kind": "option", "year": end + 1,
+                      "text": f"His team can add a fifth-year option for {end + 1} (decided by May {end}); otherwise he's an unrestricted free agent."}
+        elif accrued >= 4:
+            status = {"kind": "ufa", "year": end + 1, "text": f"Unrestricted free agent in {end + 1}: any team can sign him."}
+        elif accrued == 3:
+            status = {"kind": "rfa", "year": end + 1, "text": f"Restricted free agent in {end + 1}: his team can match any offer."}
+        else:
+            status = {"kind": "erfa", "year": end + 1, "text": f"Exclusive-rights free agent in {end + 1}: only his team can sign him."}
+    seasons = {int(y): v for y, v in (c.get("seasons") or {}).items()}
+    cap = []
+    for y in sorted(seasons):
+        if end is None or not season <= y <= end:
+            continue
+        v, cut = seasons[y], cut_savings(c, y) if y > season else None  # this season's cut decision has passed
+        cap.append({"season": y, "cap": v["cap"], "gtd": v["gtd"],
+                    "dead": round(cut[0] - cut[1], 3) if cut else None, "save": round(cut[1], 3) if cut else None})
+    hist = sorted(c.get("history") or [], key=lambda x: x.get("signed") or 0)
+    return {
+        "season": season, "deal": deal_name(h) if h else None, "signed": (h or {}).get("signed"), "years": (h or {}).get("yrs"),
+        "team": (h or {}).get("team") or c.get("team"), "end": end,
+        "left": end - season + 1 if end is not None and end >= season else 0,
+        "apy": c.get("apy"), "gtd": c.get("gtd"), "status": status,
+        "draft": {"year": c.get("draft_year"), "round": c.get("draft_round"), "pick": c.get("draft_overall")},
+        "leave_p": (leave or {}).get("leave_p"), "leave_why": (leave or {}).get("leave_why"),
+        "cap": cap,
+        "history": [{"signed": x.get("signed"), "deal": deal_name(x), "years": x.get("yrs"), "team": x.get("team"), "current": x is h}
+                    for x in hist],
+    }
+
+
 def cut_savings(c: dict, year: int) -> tuple[float, float] | None:
     """(cap number, savings) if released before `year`: savings = cap hit minus dead money
     (remaining prorated bonus plus guaranteed salary)."""
@@ -441,7 +499,8 @@ def analyze(lg, force=False) -> dict:
     res = build(players, role_use, eff, cons, season, vals.get, ages.get,
                 {pid: db[pid].get("injury_status") for pid in players})
     return {"season": season, "role_season": season if role_use is u_cur else season - 1,
-            "weeks": len(cur) if role_use is u_cur else len(prev), "players": res}
+            "weeks": len(cur) if role_use is u_cur else len(prev), "players": res,
+            "_gsis": gsis, "_contracts": cons}  # for the player page's contract card (never sent whole)
 
 
 def backtest(lg, hist: dict, as_of: int | None = None, horizon_days: int = 365) -> dict:

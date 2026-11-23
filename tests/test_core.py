@@ -869,3 +869,77 @@ def test_draft_grades_are_vs_the_league_and_short_records_count_less():
     assert ranks["long"] == 1 and ranks["short"] == 2
     # Letter grades from the shrunk score: a short record drifts toward a C.
     assert [drafts.letter(x) for x in (8, 4, 0, -5, -9, None)] == ["A", "B", "C", "D", "F", None]
+
+
+def test_todo_checks_are_per_league_and_old_ones_drop(tmp_path, monkeypatch):
+    import datetime as dt
+    import json
+    from app import store
+    monkeypatch.setattr(store, "DATA_DIR", tmp_path)
+    today = dt.date.today().isoformat()
+    assert store.set_todo("A", "fa:2026w11:123", True) == {"fa:2026w11:123": today}
+    assert store.load("B")["todo_done"] == {}                  # another league's list is untouched
+    p = store.path("A")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["todo_done"]["cal:2025-01-01:x"] = "2025-01-01"        # a tick from long ago
+    p.write_text(json.dumps(data), encoding="utf-8")
+    assert store.set_todo("A", "trade:2026w11", True) == {"fa:2026w11:123": today, "trade:2026w11": today}
+    assert store.set_todo("A", "fa:2026w11:123", False) == {"trade:2026w11": today}
+
+
+def test_hover_card_seasons_and_recent_weeks(monkeypatch):
+    from types import SimpleNamespace
+    from app import opportunity, playerstats, sleeper
+    db = {p: {"position": "WR"} for p in "abcd"}
+    box = lambda team, opp, pts: {"team": team, "opp": opp, "date": None, "stats": {"gp": 1, "pts": pts}}
+    weeks = {1: {"a": box("A", "B", 10), "b": box("B", "A", 20)}, 2: {"b": box("B", "C", 8)}, 3: {"a": box("A", "C", 7), "b": box("B", "A", 4)}}
+    monkeypatch.setattr(opportunity, "weeks_done", lambda season: [1, 2, 3] if season == 2026 else list(range(1, 19)))
+    monkeypatch.setattr(sleeper, "nfl_state", lambda: {"season": "2026"})
+    monkeypatch.setattr(playerstats, "week_stats", lambda season, week, ttl: weeks[week])
+    monkeypatch.setattr(playerstats.lineup, "projections", lambda season, week, ttl=0: {})
+    # Whole-season totals: "a" missed 2025 and played ten games in 2024; "c" played four games in 2025.
+    tot = {2025: {"b": {"team": "B", "stats": {"gp": 17, "pts": 170}}, "c": {"team": "C", "stats": {"gp": 4, "pts": 60}}},
+           2024: {"a": {"team": "A", "stats": {"gp": 10, "pts": 150, "rec": 50, "rec_tgt": 70, "rec_yd": 600}}, "b": {"team": "B", "stats": {"gp": 17, "pts": 170}}}}
+    monkeypatch.setattr(playerstats, "season_totals", lambda season: tot[season])
+    lg = SimpleNamespace(season=2026, info={"scoring_settings": {"pts": 1}}, players_db=db)
+    S = playerstats.build(lg, 2026)
+    past = [(yr, playerstats.seasons(lg, yr)) for yr in (2025, 2024)]
+    # 2025: c scored less than b, and four games is short of half the season, so c gets no per-game rank.
+    assert (past[0][1]["b"]["pts_rank"], past[0][1]["c"]["pts_rank"], past[0][1]["b"]["ppg_rank"]) == (1, 2, 1)
+    assert "ppg_rank" not in past[0][1]["c"]
+
+    A = playerstats.card(lg, "a", S, past)
+    assert [(g["week"], g["status"], g["pts"]) for g in A["recent"]] == [(3, "played", 7), (2, "bye", None), (1, "played", 10)]
+    s26, s25, s24 = A["seasons"]
+    assert (s26["season"], s26["gp"], s26["pts"], s26["in_progress"]) == (2026, 2, 17, True)
+    assert s25 == {"season": 2025, "gp": 0}                     # a missed season after his first one stays
+    assert (s24["gp"], s24["pts"], s24["ppg"], s24["pts_rank"], s24["ppg_rank"], s24["line"]) == (10, 150, 15.0, 2, 1, "50/70 rec, 600 yds")
+    assert [s["season"] for s in playerstats.card(lg, "c", S, past)["seasons"]] == [2026, 2025]   # 2024 was before his first game
+    assert playerstats.card(lg, "d", S, past)["seasons"] == []                                     # no NFL games at all
+
+
+def test_contract_view_free_agency_cap_table_and_deals():
+    from app.opportunity import contract_view
+    row = lambda cap, pro, gtd: {"cap": cap, "base": 0.0, "pro": pro, "gtd": gtd}
+    seasons = {"2024": row(1.0, 0.2, 0.0), "2025": row(1.1, 0.2, 0.0), "2026": row(1.2, 0.2, 0.5), "2027": row(1.3, 0.2, 0.0), "2028": row(5.0, 0.0, 0.0)}
+    deal = lambda typ, signed, yrs, **kw: {"apy": 1.2, "gtd": 0.7, "seasons": {}, "history": [{"type": typ, "signed": signed, "yrs": yrs, "team": "Bucs"}], **kw}
+    # A fourth-round rookie in his third season: through 2027, then unrestricted.
+    V = contract_view(deal("Drafted", 2024, 4, draft_year=2024, draft_round=4, draft_overall=125, seasons=seasons), 2026, 2, {"leave_p": 0.06})
+    assert (V["end"], V["left"], V["status"]["kind"], V["status"]["year"], V["deal"]) == (2027, 2, "ufa", 2028, "Rookie deal")
+    # The cap table runs from this season to the end of the deal (2028 is past it); this season's release
+    # decision has passed, and cutting him before 2027 leaves 0.2 of bonus and saves 1.1.
+    assert [(r["season"], r["dead"], r["save"]) for r in V["cap"]] == [(2026, None, None), (2027, 0.2, 1.1)]
+    # A first-round rookie deal ends in a fifth-year team option.
+    assert contract_view(deal("Drafted", 2025, 4, draft_round=1), 2026, 1, None)["status"]["kind"] == "option"
+    # Undrafted: three NFL seasons when it ends means restricted; two means exclusive rights.
+    assert contract_view(deal("UDFA", 2024, 3), 2026, 2, None)["status"]["kind"] == "rfa"
+    assert contract_view(deal("ERFA", 2026, 1), 2026, 1, None)["status"]["kind"] == "erfa"
+    old = contract_view(deal("UFA", 2022, 3), 2026, 6, None)
+    assert (old["status"]["kind"], old["left"]) == ("expired", 0)
+    # A multi-year "Franchise" contract is the long-term deal after the tag; an extension adds years after the old deal.
+    tagged = {"apy": 52.0, "gtd": 135.0, "seasons": {}, "history": [{"type": "Drafted", "signed": 2018, "yrs": 4, "team": "Ravens"},
+              {"type": "Franchise", "signed": 2023, "yrs": 1, "team": "Ravens"}, {"type": "Franchise", "signed": 2023, "yrs": 5, "team": "Ravens"}]}
+    T = contract_view(tagged, 2026, 8, None)
+    assert (T["deal"], T["end"]) == ("Long-term deal after the franchise tag", 2027)
+    assert [(h["deal"], h["current"]) for h in T["history"]] == [("Rookie deal", False), ("Franchise tag", False), ("Long-term deal after the franchise tag", True)]
+    assert contract_view(deal("Extension", 2025, 4), 2026, 5, None)["end"] == 2029

@@ -161,6 +161,7 @@ async function route() {
   const h = location.hash || "#/";
   clearTimeout(state.poll);  // a live page's refresh stops when you leave it
   closeSearch(false);
+  hidePcard();
   const L = locate(h);
   renderNav(h, L);
   // A new page starts at the top; going back to the page before returns to where you were.
@@ -316,7 +317,7 @@ const PAGE_WORDS = {
   "#/waivers": "pickup history waiver history claims",
   "#/track": "track record accuracy calls",
 };
-const norm = s => String(s ?? "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+const norm = s => String(s ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 function matchScore(q, text) {
   if (!q || !text) return 0;
   const qc = q.replace(/ /g, ""), tc = text.replace(/ /g, "");
@@ -514,6 +515,7 @@ function buildSearch() {
 async function openSearch(initial = "") {
   const el = $("#sr");
   if (!el.hidden) { $("#sr-q").focus(); return; }
+  hidePcard();
   search.prevFocus = document.activeElement;
   el.hidden = false;
   document.body.classList.add("sr-open");
@@ -536,6 +538,142 @@ document.addEventListener("keydown", e => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openSearch(); return; }
   if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !typing(document.activeElement) && !$(".wr-stage")) { e.preventDefault(); openSearch(); }
 });
+
+// ---------------------------------------------------------------- player hover cards
+// Resting the mouse on a player's name shows his last five weeks and last three seasons. Touch
+// screens skip it (a tap opens his page, which has all of this and more). The card stays open
+// while the pointer is on it; leaving it, Esc, scrolling or a click closes it.
+const pcard = { data: new Map(), ov: null, el: null, link: null, pid: null, showT: 0, hideT: 0, preT: 0 };
+const PLAYER_HREF = /^#\/player\/(\d+)$/;
+
+function pcardFetch(pid) {
+  if (pcard.ov !== state.ov) { pcard.data.clear(); pcard.ov = state.ov; }  // fresh numbers after a rebuild
+  let p = pcard.data.get(pid);
+  if (!p) {
+    p = api(`/api/player/${pid}/card`);
+    pcard.data.set(pid, p);
+    p.then(C => { p.value = C; }, () => pcard.data.delete(pid));
+  }
+  return p;
+}
+function pcardWeeks(recent) {  // newest first; a run of missed weeks folds into one row
+  const out = [];
+  for (const g of recent) {
+    const last = out[out.length - 1];
+    if (g.status !== "played" && last && last.status === g.status) last.first = g.week;
+    else out.push({ ...g, first: g.week });
+  }
+  return out;
+}
+function pcardHTML(C) {
+  const rk = n => n ? `${esc(C.pos)}${n}` : "–";
+  const years = C.years_exp == null ? "" : C.years_exp === 0 ? "rookie" : `year ${C.years_exp + 1}`;
+  const meta = [C.nfl_team && C.nfl_team !== "FA" ? esc(C.nfl_team) : "", C.age != null ? `age ${C.age}` : "", years].filter(Boolean).join(" · ");
+  const where = C.mine ? "On your roster" : C.owner ? `On ${esc(C.owner)}'s roster` : "Free agent";
+  const weeks = pcardWeeks(C.recent || []).map(g => {
+    const wk = `<span class="pc-wk">Wk ${g.first === g.week ? g.week : `${g.first}–${g.week}`}</span>`;
+    return g.status === "played"
+      ? `<li>${wk}<span class="pc-opp">${g.opp ? `vs ${esc(g.opp)}` : ""}</span><b class="pc-pts">${g.pts.toFixed(1)}</b><span class="pc-rk${g.rank <= 12 ? " top" : ""}">${rk(g.rank)}</span>${g.line ? `<span class="pc-line">${esc(g.line)}</span>` : ""}</li>`
+      : `<li class="off">${wk}<span class="pc-opp">${GAME_STATUS[g.status] || esc(g.status)}</span></li>`;
+  }).join("");
+  const seasons = (C.seasons || []).map(s => s.gp
+    ? `<tr><td><b>${s.season}</b>${s.team ? ` <span class="pc-team">${esc(s.team)}</span>` : ""}${s.in_progress ? ' <span class="pc-team">so far</span>' : ""}</td>
+        <td class="num">${s.gp}</td><td class="num">${s.pts.toFixed(1)}</td><td class="num">${s.ppg.toFixed(1)}</td><td class="num pc-rk${s.pts_rank <= 12 ? " top" : ""}">${rk(s.pts_rank)}</td></tr>
+       ${s.line ? `<tr class="pc-sline"><td colspan="5">${esc(s.line)}</td></tr>` : ""}`
+    : `<tr class="off"><td><b>${s.season}</b></td><td colspan="4">${s.in_progress ? "Hasn't played yet" : "Didn't play"}</td></tr>`).join("");
+  return `<div class="pc-head">${posBadge(C.pos)}<div class="pc-id"><div class="pc-name">${esc(C.name)}</div><div class="pc-meta">${meta}</div></div>
+      <div class="pc-val"><b>${fmt(C.value)}</b><span>value</span></div></div>
+    <div class="pc-own">${where}${C.injury ? ` · <span class="delta-neg">${esc(C.injury)}</span>` : ""}${C.contract ? ` · ${esc(C.contract)}` : ""}</div>
+    ${weeks ? `<div class="pc-sec"><div class="pc-h">Last ${C.recent.length} weeks · ${C.season}</div><ul class="pc-weeks">${weeks}</ul></div>` : ""}
+    <div class="pc-sec"><div class="pc-h">Last three seasons</div>${seasons
+      ? `<table class="pc-seasons"><thead><tr><th>Season</th><th class="num">Games</th><th class="num">Pts</th><th class="num">Per game</th><th class="num">Finish</th></tr></thead><tbody>${seasons}</tbody></table>`
+      : `<p class="pc-none">${C.years_exp === 0 ? "Rookie: no NFL games yet." : "No NFL games in the last three seasons."}</p>`}</div>
+    <div class="pc-foot">Points in your league's scoring. Finish is his rank among ${esc(C.pos)}s.</div>`;
+}
+// Under the name if it fits, else over it, else beside it; never on top of the name itself, so it
+// can still be clicked. In a window too small for any of those, the roomier side scrolls.
+function placePcard() {
+  const el = pcard.el, a = pcard.link;
+  if (!el || !a || !a.isConnected) return hidePcard();
+  el.style.maxHeight = "";
+  const r = a.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight, m = 8, gap = 6, side = 14;
+  const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+  const below = vh - m - r.bottom - gap, above = r.top - gap - m;
+  const clampX = x => Math.max(m, Math.min(x, vw - m - w));
+  let top, left;
+  if (h <= below || h <= above) {
+    top = h <= below ? r.bottom + gap : r.top - gap - h;
+    left = clampX(r.left);
+  } else if (vw - m - r.right - side >= w || r.left - side - m >= w) {
+    left = vw - m - r.right - side >= w ? r.right + side : r.left - side - w;
+    top = Math.max(m, Math.min(r.top + r.height / 2 - h / 2, vh - m - h));
+  } else {
+    const room = Math.max(below, above);
+    el.style.maxHeight = `${Math.max(120, room)}px`;
+    top = below >= above ? r.bottom + gap : r.top - gap - Math.min(h, room);
+    left = clampX(r.left);
+  }
+  el.style.top = `${Math.round(top)}px`;
+  el.style.left = `${Math.round(left)}px`;
+}
+function showPcard(a) {
+  const m = (a.getAttribute("href") || "").match(PLAYER_HREF);
+  if (!m || !a.isConnected) return;
+  const pid = m[1];
+  if (!pcard.el) {
+    pcard.el = document.createElement("div");
+    pcard.el.id = "pcard"; pcard.el.className = "pcard"; pcard.el.hidden = true;
+    pcard.el.setAttribute("role", "tooltip");
+    document.body.append(pcard.el);
+  }
+  const el = pcard.el, name = esc(a.textContent.trim());
+  if (pcard.link && pcard.link !== a) pcard.link.removeAttribute("aria-describedby");
+  pcard.link = a; pcard.pid = pid;
+  a.setAttribute("aria-describedby", "pcard");
+  const p = pcardFetch(pid);
+  el.innerHTML = p.value ? pcardHTML(p.value)
+    : `<div class="pc-head"><div class="pc-id"><div class="pc-name">${name}</div><div class="pc-meta">Loading his stats…</div></div></div>
+       <div class="pc-sec"><div class="skel skel-line w70"></div><div class="skel skel-line"></div><div class="skel skel-line w40"></div></div>`;
+  el.hidden = false;
+  placePcard();
+  if (p.value) return;
+  const fill = html => { if (pcard.pid === pid && !el.hidden) { el.innerHTML = html; placePcard(); } };
+  p.then(C => fill(pcardHTML(C)), e => fill(`<div class="pc-name">${name}</div><p class="pc-none">Couldn't load his stats. ${esc(e.message)}</p>`));
+}
+function hidePcard() {
+  clearTimeout(pcard.showT); clearTimeout(pcard.hideT); clearTimeout(pcard.preT);
+  if (pcard.link) pcard.link.removeAttribute("aria-describedby");
+  pcard.link = pcard.pid = null;
+  if (pcard.el) pcard.el.hidden = true;
+}
+(function wirePcards() {
+  const linkAt = t => {
+    const a = t instanceof Element ? t.closest('a[href^="#/player/"]') : null;
+    return a && !a.closest(".pcard, #sr, .wr-stage") ? a : null;
+  };
+  const isOpen = () => pcard.el && !pcard.el.hidden;
+  document.addEventListener("pointerover", e => {
+    if (e.pointerType !== "mouse" || e.buttons) return;  // not on touch, and not while dragging or selecting
+    if (isOpen() && pcard.el.contains(e.target)) { clearTimeout(pcard.hideT); return; }
+    const a = linkAt(e.target);
+    clearTimeout(pcard.showT); clearTimeout(pcard.preT);
+    if (a && a === pcard.link && isOpen()) { clearTimeout(pcard.hideT); return; }
+    if (a) {
+      clearTimeout(pcard.hideT);
+      // Start loading once the pointer settles on the name, so the card usually opens complete.
+      const m = (a.getAttribute("href") || "").match(PLAYER_HREF);
+      if (m) pcard.preT = setTimeout(() => pcardFetch(m[1]), 130);
+      pcard.showT = setTimeout(() => showPcard(a), isOpen() ? 120 : 420);
+      return;
+    }
+    if (isOpen()) { clearTimeout(pcard.hideT); pcard.hideT = setTimeout(hidePcard, 220); }  // moved off: a short grace to reach the card
+  });
+  document.addEventListener("pointerout", e => { if (!e.relatedTarget) { clearTimeout(pcard.showT); clearTimeout(pcard.preT); if (isOpen()) pcard.hideT = setTimeout(hidePcard, 220); } });  // left the window
+  document.addEventListener("pointerdown", e => { if (isOpen() && !pcard.el.contains(e.target)) hidePcard(); }, true);
+  document.addEventListener("scroll", e => { if (isOpen() && !(e.target instanceof Node && pcard.el.contains(e.target))) hidePcard(); }, { capture: true, passive: true });
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && isOpen()) hidePcard(); });
+  window.addEventListener("blur", hidePcard);
+})();
 
 // ---------------------------------------------------------------- start
 (function start() {

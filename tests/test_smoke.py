@@ -37,13 +37,13 @@ ROUTES = {
     "#/draftday": "<h1>Draft day", "#/wrapped": "<h1>Season wrapped", "#/matchup": "<h1>Matchup", "#/draftday/replay": "Before pick",
 }
 # Cards that load after the page renders: route -> text that appears once they've loaded.
-LATE = {"#/deadline": ("By position and age", "Vs. similar players"), "#/trade": ("How they trade",), "#/settings": (" OK</span>",), "#/future": ("Rank after",),
+LATE = {"#/": ('class="todo-check',), "#/deadline": ("By position and age", "Vs. similar players"), "#/trade": ("How they trade",), "#/settings": (" OK</span>",), "#/future": ("Rank after",),
         "#/prices": ("Avg. result on KTC",), "#/buylow": ("Vs. similar players",)}
 API = ["overview", "players", "picks", "suggestions", "drafts", "rankings", "waivers", "pickups", "breakouts",
        "backtest", "season", "draft-prep", "trade-review", "records", "trades", "feed", "status", "team/1",
        "deadline", "buylow", "future", "pick-timing", "league-prices", "phone",
        "target", "calculators", "checks", "recap", "roster-room", "rookie-hits", "seasonal", "calendar", "health", "lineup", "secondhalf",
-       "track-record", "draftday", "draftday?replay=1", "offseason", "matchup", "scout?b=1", "rookie-classes", "wrapped", "plan/propose?goal=2", "offers", "offers/assets", "leagues", "leagues/lookup?league_id=1327705946058686464"]
+       "track-record", "draftday", "draftday?replay=1", "offseason", "matchup", "scout?b=1", "rookie-classes", "wrapped", "plan/propose?goal=2", "offers", "offers/assets", "todo", "leagues", "leagues/lookup?league_id=1327705946058686464"]
 
 
 def _browser() -> str | None:
@@ -100,6 +100,29 @@ def test_player_stats(server):
     with urllib.request.urlopen(f"{server}/api/player/{pid}/stats", timeout=600) as r:
         out = json.loads(r.read())
     assert out["season"] and (out["games"] is None or len(out["games"]) == out["weeks"])
+
+
+def test_player_card(server):
+    with urllib.request.urlopen(f"{server}/api/players", timeout=600) as r:
+        pid = json.loads(r.read())[0]["id"]
+    with urllib.request.urlopen(f"{server}/api/player/{pid}/card", timeout=600) as r:
+        out = json.loads(r.read())
+    # His last five weeks (newest first) and up to three seasons (newest first, each with games played).
+    assert out["name"] and out["pos"] and len(out["recent"]) <= 5 and len(out["seasons"]) <= 3
+    assert [g["week"] for g in out["recent"]] == sorted((g["week"] for g in out["recent"]), reverse=True)
+    assert [s["season"] for s in out["seasons"]] == sorted((s["season"] for s in out["seasons"]), reverse=True)
+
+
+def test_todo_ticks(server):
+    def post(done):
+        req = urllib.request.Request(f"{server}/api/todo", data=json.dumps({"id": "smoke:test", "done": done}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read())["done"]
+    assert "smoke:test" in post(True)
+    with urllib.request.urlopen(f"{server}/api/todo", timeout=60) as r:
+        assert "smoke:test" in json.loads(r.read())["done"]
+    assert "smoke:test" not in post(False)
 
 
 def test_trade_tree(server):
@@ -185,6 +208,7 @@ def test_page(server, route):
     assert marker in dom, f"{route}: page didn't render (missing '{marker}')"
     if route.startswith("#/player/"):
         assert "Game log" in dom, f"{route}: the season stats card didn't load"
+        assert 'id="pl-contract"' in dom, f"{route}: no contract card"
     for late in LATE.get(route, ()):
         assert late in dom, f"{route}: a card that loads after the page didn't render (missing '{late}')"
     assert "data-js-error" not in dom, f"{route}: JavaScript error"

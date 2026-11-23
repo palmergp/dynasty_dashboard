@@ -2,6 +2,7 @@
 in data/leagues/<league_id>/user.json so switching leagues never mixes them."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import shutil
 import threading
@@ -16,6 +17,7 @@ EMPTY = {
     "player_notes": {},      # sleeper_id -> text
     "window_overrides": {},  # user_id -> "contend" | "rebuild" | "middle"
     "overrides": {"players": {}, "pick_multipliers": {}},  # sleeper_id -> value; "2027-1" or "1" -> multiplier
+    "todo_done": {},         # Home's "Do this next" item id -> day you checked it off
 }
 
 
@@ -64,3 +66,22 @@ def set_entry(league_id: str, section: str, key: str, value, subsection: str | N
             target[key] = value
         _save(league_id, data)
         return data
+
+
+TODO_KEEP_DAYS = 60  # item ids carry their week or date, so old checks only take up space
+
+
+def set_todo(league_id: str, item_id: str, done: bool) -> dict:
+    """Check off (or un-check) one "Do this next" item, dropping checks older than two months."""
+    with _lock:
+        data = load(league_id)
+        marks = data["todo_done"]
+        today = dt.date.today()
+        if done:
+            marks[item_id] = today.isoformat()
+        else:
+            marks.pop(item_id, None)
+        cutoff = (today - dt.timedelta(days=TODO_KEEP_DAYS)).isoformat()
+        data["todo_done"] = {k: v for k, v in marks.items() if isinstance(v, str) and v >= cutoff}
+        _save(league_id, data)
+        return data["todo_done"]

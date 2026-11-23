@@ -704,24 +704,23 @@ tr.muted-row td { opacity: .78; }
   .hstat .v { font-size: 19px; }
 }
 .home-grid { display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 16px; align-items: start; margin-bottom: 16px; }
+.home-grid > *, .home-side > * { min-width: 0; }  /* shrink with the screen instead of widening the page */
 .home-grid > .card, .home-side > .card { margin-bottom: 0; }
 .home-grid > .todo-card { align-self: stretch; }
 .home-side { display: grid; gap: 16px; min-width: 0; }
-@media (max-width: 980px) { .home-grid { grid-template-columns: 1fr; } .home-side { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); } }
+@media (max-width: 980px) { .home-grid { grid-template-columns: minmax(0, 1fr); } .home-side { grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); } }
 .todo { display: flex; flex-direction: column; gap: 10px; }
-.todo-item { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 13px 16px; border: 1px solid var(--border); border-left: 4px solid var(--border-strong);
+.todo-item { display: flex; align-items: flex-start; gap: 14px; padding: 13px 16px; border: 1px solid var(--border); border-left: 4px solid var(--border-strong);
   border-radius: 11px; background: var(--panel); }
 .todo-item.tone-urgent { border-left-color: var(--bad); }
 .todo-item.tone-warn { border-left-color: var(--warn); }
 .todo-item.tone-info { border-left-color: var(--accent); }
-.todo-item.tone-done { border-left-color: var(--good); background: var(--panel-2); }
 .todo-body { flex: 1 1 340px; min-width: 0; }
 .todo-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .kicker { font-size: 11.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
-.tone-urgent .kicker { color: var(--bad); } .tone-warn .kicker { color: var(--warn); } .tone-info .kicker { color: var(--accent); } .tone-done .kicker { color: var(--good); }
+.tone-urgent .kicker { color: var(--bad); } .tone-warn .kicker { color: var(--warn); } .tone-info .kicker { color: var(--accent); }
 .todo-title { font-weight: 700; font-size: 15px; margin-top: 2px; letter-spacing: -0.005em; }
 .todo-text { color: var(--text-2); font-size: 13.5px; margin-top: 2px; }
-.tone-done .todo-title { font-weight: 600; }
 .mu-mini { display: grid; gap: 8px; }
 .mm-side { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 10px; }
 .mm-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -840,6 +839,89 @@ table.keys td { border: 0; padding: 5px 8px 5px 0; vertical-align: middle; }
 table.keys td:first-child { white-space: nowrap; }
 table.keys tbody tr:hover > td { background: none; }
 
+/* ---- player hover card: last five weeks and three seasons */
+.pcard { position: fixed; z-index: 150; width: 392px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto; overscroll-behavior: contain;
+  padding: 14px 16px 11px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow-lg);
+  font-size: 13px; line-height: 1.4; }
+.pcard[hidden] { display: none; }
+.pcard:not([hidden]) { animation: pc-in .14s ease-out; }
+@keyframes pc-in { from { opacity: 0; transform: translateY(3px); } }
+.pc-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+.pc-head .pos { align-self: start; margin-top: 3px; }
+.pc-name { font-weight: 800; font-size: 15.5px; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pc-meta { font-size: 12px; color: var(--muted); }
+.pc-val { text-align: right; line-height: 1.15; }
+.pc-val b { font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.pc-val span { display: block; font-size: 10px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.pc-own { font-size: 12px; color: var(--text-2); margin-top: 6px; }
+.pc-sec { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border); }
+.pc-h { font-size: 10.5px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 5px; }
+.pc-weeks { list-style: none; margin: 0; padding: 0; }
+.pc-weeks li { display: grid; grid-template-columns: 58px minmax(0, 1fr) auto 44px; column-gap: 8px; align-items: baseline; padding: 4px 0; }
+.pc-weeks li + li { border-top: 1px dashed var(--border); }
+.pc-wk { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pc-opp { font-size: 12.5px; font-weight: 600; }
+.pc-weeks li.off .pc-opp { font-weight: 500; color: var(--muted); font-style: italic; }
+.pc-pts { font-variant-numeric: tabular-nums; text-align: right; font-size: 13.5px; }
+.pc-rk { font-size: 11.5px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pc-rk.top { color: var(--good); font-weight: 700; }
+.pc-line { grid-column: 2 / -1; font-size: 11.5px; color: var(--text-2); }
+.pc-seasons { font-size: 12.5px; }
+.pc-seasons th, .pc-seasons td { padding: 4px 0 4px 8px; border: 0; }
+.pc-seasons th:first-child, .pc-seasons td:first-child { padding-left: 0; }
+.pc-seasons th { font-size: 10.5px; padding-bottom: 3px; }
+.pc-seasons tbody tr:hover > td { background: none; }
+.pc-seasons tr:not(.pc-sline):not(:first-child) td { border-top: 1px dashed var(--border); }
+.pc-seasons tr.pc-sline td { padding-top: 0; font-size: 11.5px; color: var(--text-2); }
+.pc-seasons tr.off td { color: var(--muted); font-style: italic; }
+.pc-seasons tr.off td b { font-style: normal; color: var(--text); }
+.pc-team { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+.pc-none { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+.pc-foot { margin-top: 9px; font-size: 11px; color: var(--muted); }
+
+/* ---- the player page's contract card */
+.warn-txt { color: var(--warn); font-weight: 600; }
+.contract-line { margin: 12px 0 0; }
+.contract-why { margin: 6px 0 0; color: var(--text-2); }
+.contract-more { margin-top: 10px; }
+.contract-more[open] > summary { margin-bottom: 8px; }
+.cap-table { max-width: 640px; }
+@media (max-width: 640px) { .cap-table th, .cap-table td { padding-left: 6px; padding-right: 6px; } }
+ul.deal-list { list-style: none; margin: 0; padding: 0; }
+.deal-list li { padding: 6px 0; border-top: 1px solid var(--border); font-size: 13px; }
+.deal-list li:first-child { border-top: 0; }
+.deal-list li b { display: inline-block; min-width: 42px; font-variant-numeric: tabular-nums; }
+
+/* ---- "Do this next": tick an item off and it drops to the Done list */
+.todo-main { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.todo-check { position: relative; flex: none; width: 26px; height: 26px; margin-top: 1px; padding: 0; border-radius: 50%; border: 2px solid var(--border-strong);
+  background: var(--panel); color: transparent; display: inline-grid; place-items: center; cursor: pointer; transition: background-color .15s, border-color .15s, color .15s, transform .12s; }
+.todo-check::before { content: ""; position: absolute; inset: -9px; border-radius: 50%; }  /* a finger-sized target */
+.todo-check svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
+.todo-check:hover { border-color: var(--good); color: var(--good); }
+.todo-check.on { background: var(--good); border-color: var(--good); color: var(--panel); }
+.todo-check.on:hover { color: var(--panel); filter: brightness(1.08); }
+.todo-check.static { cursor: default; }
+.todo-check.static:hover { filter: none; }
+.todo-check:active:not(.static) { transform: scale(.88); }
+.todo-item.leaving { animation: todo-out .26s ease-in forwards; }
+@keyframes todo-out { to { opacity: 0; transform: translateX(14px); } }
+.todo-done-h { display: flex; align-items: center; gap: 8px; margin: 8px 2px 0; font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.todo-done-h::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.todo-done-h span { min-width: 20px; text-align: center; padding: 0 6px; border-radius: 99px; background: var(--good-soft); color: var(--good); font-size: 11px; letter-spacing: 0; }
+.todo-item.is-done { padding: 9px 14px; background: var(--panel-2); border-left-color: var(--good); align-items: center; }
+.todo-item.is-done .todo-check { margin-top: 0; }
+.todo-item.is-done .todo-main { gap: 2px 12px; }
+.todo-item.is-done .todo-body { flex: 1 1 200px; min-width: 0; }
+.todo-item.is-done .kicker { color: var(--good); font-size: 10.5px; }
+.todo-item.is-done .todo-title { font-weight: 500; font-size: 13.5px; color: var(--text-2); margin-top: 0; overflow-wrap: anywhere; }
+.todo-item.is-done.ticked .todo-title { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--muted) 70%, transparent); }
+.todo-item.is-done .todo-again { flex: none; font-size: 12.5px; font-weight: 600; white-space: nowrap; background: none; border: 0; padding: 4px 2px; color: var(--accent); }
+.todo-item.is-done .todo-again:hover { text-decoration: underline; text-underline-offset: 2px; }
+.todo-clear { display: flex; align-items: center; gap: 14px; padding: 16px; border-radius: 11px; background: var(--good-soft); }
+.todo-clear > svg { flex: none; width: 34px; height: 34px; padding: 7px; border-radius: 50%; background: var(--good); color: var(--panel); fill: none; stroke: currentColor; stroke-width: 3.2; stroke-linecap: round; stroke-linejoin: round; }
+.todo-clear b { font-size: 15px; }
+
 /* ---- back to top */
 .to-top { position: fixed; right: 20px; bottom: 24px; z-index: 35; width: 44px; height: 44px; padding: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
   background: var(--panel); color: var(--text-2); border: 1px solid var(--border-strong); box-shadow: var(--shadow-lg); }
@@ -852,7 +934,9 @@ table.keys tbody tr:hover > td { background: none; }
 #view.enter > * { animation: page-in .22s ease-out both; }
 @keyframes page-in { from { opacity: 0; transform: translateY(4px); } }
 @media (prefers-reduced-motion: reduce) {
-  #view.enter > *, .sr-box, .sr-back, .toast { animation: none; }
+  #view.enter > *, .sr-box, .sr-back, .toast, .pcard:not([hidden]), .todo-item.leaving { animation: none; }
+  .todo-check { transition: none; }
+  .todo-check:active:not(.static) { transform: none; }
   .skel { animation: none; }
   .mgr-card { transition: none; }
   .mgr-card:hover { transform: none; }

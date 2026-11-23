@@ -95,7 +95,8 @@ function lineChart(host, opts) {
   for (const mk of markers) {
     const mx = x(Date.parse(mk.date));
     svg.append(svgEl("line", { x1: mx, x2: mx, y1: m.t, y2: m.t + ih, stroke: "var(--axis)", "stroke-width": 1 }));
-    const lab = svgEl("text", { x: mx + 4, y: m.t + 10, "font-size": 11, fill: "var(--chart-muted)" });
+    const atEnd = W - mx < 52;  // too close to the right edge (narrow charts): label on the left of the line
+    const lab = svgEl("text", { x: atEnd ? mx - 4 : mx + 4, y: m.t + 10, "text-anchor": atEnd ? "end" : "start", "font-size": 11, fill: "var(--chart-muted)" });
     lab.textContent = mk.label; svg.append(lab);
   }
 

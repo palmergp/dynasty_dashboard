@@ -162,12 +162,23 @@ def player(pid: str):
     hist = A["hist"]
     series = hist["values"].get(pid) or [None] * len(hist["dates"])
     return _clean({
+        "contract": _contract(lg, pid, a),
         "player": a, "owner": owner["manager"] if owner else None, "owner_rid": owner["roster_id"] if owner else None,
         "is_mine": bool(owner and lg.me and owner["roster_id"] == lg.me["roster_id"]),
         "dates": hist["dates"], "history": [round(v) if v is not None else None for v in series],
         "outlook": a.get("age_outlook"),
         "curve": [{"age": age, "ratio": r["ratio"], "n": r["n"]} for age, r in sorted((A["curve"].get(a["pos"]) or {}).items())],
     })
+
+
+def _contract(lg, pid: str, a: dict) -> dict | None:
+    """His contract from OverTheCap (via the breakout model's copy), or None when there's none on file."""
+    g = (lg.opportunity.get("_gsis") or {}).get(pid)
+    c = (lg.opportunity.get("_contracts") or {}).get(g) if g else None
+    if not c:
+        return None
+    o = lg.opportunity["players"].get(pid) or {}
+    return opportunity.contract_view(c, lg.season, a.get("years_exp"), o.get("contract"))
 
 
 @app.get("/api/player/{pid}/history")
@@ -187,6 +198,36 @@ def player_stats(pid: str):
         raise HTTPException(404, "No such player")
     S = _memo("season-stats", lg, lambda: playerstats.build(lg, playerstats.stats_season(lg)))
     return _clean(playerstats.player(lg, pid, S) or {"season": S["season"], "games": None})
+
+
+_card_lock = threading.Lock()  # the first card after a rebuild downloads; later ones wait and reuse it
+
+
+@app.get("/api/player/{pid}/card")
+def player_card(pid: str):
+    """The hover card: who he is and where he's rostered, his last five weeks, and his last
+    three seasons in this league's scoring."""
+    lg = league()
+    if pid not in lg.players_db:
+        raise HTTPException(404, "No such player")
+    owner = next((t for t in lg.teams.values() for a in t["players"] if a["id"] == pid), None)
+    a = next((x for x in owner["players"] if x["id"] == pid), None) if owner else lg.player_asset(pid)
+    with _card_lock:
+        S = _memo("season-stats", lg, lambda: playerstats.build(lg, playerstats.stats_season(lg)))
+        past = []
+        for yr in (S["season"] - 1, S["season"] - 2):
+            try:
+                past.append((yr, _memo(f"card-season:{yr}", lg, lambda yr=yr: playerstats.seasons(lg, yr))))
+            except Exception as e:  # an old season that won't download shouldn't sink the card
+                print(f"season totals {yr} failed: {e}")
+    end = ((lg.opportunity["players"].get(pid) or {}).get("contract") or {}).get("end")
+    return _clean({
+        **{k: a.get(k) for k in ("id", "name", "pos", "nfl_team", "age", "years_exp", "injury", "value")},
+        "owner": owner["manager"] if owner else None, "owner_rid": owner["roster_id"] if owner else None,
+        "mine": bool(owner and lg.me and owner["roster_id"] == lg.me["roster_id"]),
+        "contract": None if end is None or end < lg.season else "contract year" if end == lg.season else f"signed through {end}",
+        **playerstats.card(lg, pid, S, past),
+    })
 
 
 @app.get("/api/picks")
@@ -745,6 +786,25 @@ def feed_report():
 def feed_seen():
     feed.mark_seen(league())
     return {"ok": True}
+
+
+class TodoIn(BaseModel):
+    id: str
+    done: bool
+
+
+@app.get("/api/todo")
+def todo_marks():
+    """Home's "Do this next" items you've checked off (item id -> day), so they stay checked on
+    every device."""
+    return {"done": store.load(league().cfg["league_id"])["todo_done"]}
+
+
+@app.post("/api/todo")
+def todo_mark(body: TodoIn):
+    if not body.id.strip() or len(body.id) > 300:
+        raise HTTPException(400, "Bad item id")
+    return {"done": store.set_todo(league().cfg["league_id"], body.id, body.done)}
 
 
 @app.get("/api/trade-review")

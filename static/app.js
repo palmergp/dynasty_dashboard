@@ -188,7 +188,7 @@ function needCell(z) {
 // This week at a glance: what to do next (worked out from the other pages), your matchup and
 // season, and what's coming up. Each card loads on its own so a slow one doesn't hold the page.
 Object.assign(HELP, {
-  todo: "Things worth doing now, worked out from the rest of the app: your lineup, the trade deadline, free agents, what's changed, the calendar and, after the season, the offseason checklist. Each one opens the page that handles it.",
+  todo: "Things worth doing now, worked out from the rest of the app: your lineup, the trade deadline, free agents, what's changed, the calendar and, after the season, the offseason checklist. Each one opens the page that handles it. Using its button, or ticking its circle, checks it off: it moves to Done (tick again to undo) and stays there on every device until the advice changes.",
 });
 const daysUntil = d => Math.round((new Date(d + "T00:00") - new Date(new Date().toDateString())) / 864e5);
 const whenTxt = d => { const n = daysUntil(d); return n < 0 ? `${-n} day${n === -1 ? "" : "s"} ago` : n === 0 ? "today" : n === 1 ? "tomorrow" : `in ${n} days`; };
@@ -281,10 +281,38 @@ function landscapeCard(ov, open = false) {
 }
 
 // "Do this next": each source is optional; whatever loads gets ranked by how soon it matters.
+// Using an item's button, or ticking its circle, checks it off: it drops to a Done list and stays
+// checked on every device (the server keeps the ticks). An item's id carries its week or date and
+// the players in it, so a tick lasts until the advice itself changes.
+const todo = { done: {}, server: true, items: [], feedId: null };
+const TICK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const todoLocalKey = () => `todo:${state.ov?.config?.league_id || ""}`;
+const strHash = s => [...String(s)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7).toString(36);
+async function todoLoadMarks() {
+  try {
+    todo.done = (await api("/api/todo")).done || {}; todo.server = true;
+    // Ticks kept in this browser while the server was older move to the server once.
+    let local = {};
+    try { local = JSON.parse(localStorage.getItem(todoLocalKey()) || "{}"); localStorage.removeItem(todoLocalKey()); } catch { /* private mode */ }
+    Object.keys(local).filter(id => !todo.done[id]).forEach(id => todoMark(id, true));
+  }
+  catch {  // a server started before this feature existed: keep the ticks in this browser instead
+    todo.server = false;
+    try { todo.done = JSON.parse(localStorage.getItem(todoLocalKey()) || "{}"); } catch { todo.done = {}; }
+  }
+}
+function todoMark(id, on) {
+  if (!id) return;
+  if (on) todo.done[id] = localToday(); else delete todo.done[id];
+  if (todo.server) api("/api/todo", { method: "POST", body: { id, done: on } }).catch(() => toast("Couldn't save that check mark. Is the server running?"));
+  else try { localStorage.setItem(todoLocalKey(), JSON.stringify(todo.done)); } catch { /* private mode: lasts until reload */ }
+}
+const todoOpen = i => !i.done && !(i.id && todo.done[i.id]);
+
 async function homeTodo(me, feedP) {
   const safe = p => Promise.resolve(p).then(x => x, () => null);
   const [L, C, D, W, F] = await Promise.all([safe(api("/api/lineup")), safe(cachedApi("calendar", "/api/calendar")),
-    safe(cachedApi("deadline", "/api/deadline")), safe(pickupsData()), safe(feedP)]);
+    safe(cachedApi("deadline", "/api/deadline")), safe(pickupsData()), safe(feedP), todoLoadMarks()]);
   const inSeason = !!(L && L.week);
   const O = inSeason ? null : await safe(cachedApi("offseason", "/api/offseason"));
   const host = $("#todo");
@@ -292,6 +320,8 @@ async function homeTodo(me, feedP) {
   const when = $("#home-when");
   if (when && C) when.textContent = `${state.ov.league.name} · ${C.week && inSeason ? `Week ${C.week}` : "Offseason"} · ${state.ov.league.season}`;
   const items = [];
+  todo.feedId = null;
+  const wk = inSeason ? `${state.ov.league.season}w${L.week}` : `d${Math.floor((Date.now() / 864e5 + 3) / 7)}`;
   const names = xs => xs.length < 3 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
   const dot = s => (s && !/[.!?]$/.test(s) ? s + "." : s || "");
 
@@ -299,7 +329,7 @@ async function homeTodo(me, feedP) {
     const d = D.deadline.dates[0], days = daysUntil(d);
     if (days >= 0 && days <= 28) {
       const top = D.players[0], buyer = top && (top.buyers || [])[0], ask = buyer && (buyer.asks || [])[0];
-      items.push({ pri: days <= 7 ? 100 : 70, tone: days <= 7 ? "urgent" : "warn",
+      items.push({ id: `deadline:${d}:${days <= 7 ? "final" : "soon"}:${top ? top.id : "-"}`, pri: days <= 7 ? 100 : 70, tone: days <= 7 ? "urgent" : "warn",
         kicker: `Trade deadline · ${shortDate(d)} · ${whenTxt(d)}`,
         title: top ? `Sell ${top.name}${buyer ? ` to ${buyer.manager}` : ""} before the deadline` : "The trade deadline is coming up",
         text: top ? `${ask ? `Ask for ${names(ask.get.map(a => a.name))}: ${pct(ask.gain_pct, 0)} for you, about ${ask.acceptance}% they accept. ` : ""}${dot((top.reasons || [])[0])} Your sell list has ${D.players.length} player${D.players.length === 1 ? "" : "s"}${D.players.length > 1 ? `, also ${names(D.players.slice(1, 3).map(p => p.name))}` : ""}.`
@@ -312,12 +342,12 @@ async function homeTodo(me, feedP) {
   if (L && L.week && L.is_me) {
     const X = L.changes;
     if (X && X.start.length) {
-      items.push({ pri: 90, tone: L.flags.length ? "urgent" : "warn", kicker: `Lineup · week ${L.week}`,
+      items.push({ id: `lineup:${wk}:${X.start.map(p => p.id).sort().join(",")}`, pri: 90, tone: L.flags.length ? "urgent" : "warn", kicker: `Lineup · week ${L.week}`,
         title: `Make ${X.start.length} lineup change${X.start.length === 1 ? "" : "s"} in Sleeper`,
         text: `Start ${names(X.start.map(p => p.name))}; bench ${names(X.sit.map(p => p.name))}. Projected ${L.proj_current.toFixed(1)} → ${L.proj_recommended.toFixed(1)}${L.win_current != null && L.win_current !== L.win_recommended ? `, win chance ${L.win_current}% → ${L.win_recommended}%` : ""}.`,
         href: "#/lineup", cta: "Set lineup" });
     } else if (L.flags.length) {
-      items.push({ pri: 85, tone: "urgent", kicker: `Lineup · week ${L.week}`, title: "Check your starters", text: dot(L.flags.join(". ")), href: "#/lineup", cta: "Lineup" });
+      items.push({ id: `flags:${wk}:${strHash(L.flags.join("|"))}`, pri: 85, tone: "urgent", kicker: `Lineup · week ${L.week}`, title: "Check your starters", text: dot(L.flags.join(". ")), href: "#/lineup", cta: "Lineup" });
     } else {
       items.push({ pri: 4, done: true, kicker: `Lineup · week ${L.week}`, title: "Your lineup is already the best one for this week", href: "#/lineup", cta: "Lineup" });
     }
@@ -328,18 +358,19 @@ async function homeTodo(me, feedP) {
     const parts = [["injury", "injury update", "injury updates"], ["value", "value move", "value moves"], ["trade", "trade", "trades"],
       ["available", "newly available player", "newly available players"], ["breakout", "new breakout flag", "new breakout flags"], ["move", "notable add", "notable adds"]]
       .map(([k, one, many]) => [count(k), one, many]).filter(([c]) => c).map(([c, one, many]) => `${c} ${c === 1 ? one : many}`);
-    items.push({ pri: inj ? 80 : 40, tone: inj ? "warn" : "info", kicker: "Since your last visit",
+    todo.feedId = `feed:${F.since}:${F.items.length}`;
+    items.push({ id: todo.feedId, pri: inj ? 80 : 40, tone: inj ? "warn" : "info", kicker: "Since your last visit",
       title: inj ? `${inj} injury update${inj === 1 ? "" : "s"} on your roster` : `${F.items.length} change${F.items.length === 1 ? "" : "s"} around your team and the league`,
       text: dot(parts.join(", ")), scroll: "#dash-feed", cta: "Review" });
   }
   if (W && (W.suggestions || []).length) {
     const s = W.suggestions[0], a = s.asset;
-    items.push({ pri: 60, tone: "info", kicker: "Free agents",
+    items.push({ id: `fa:${wk}:${a.id}`, pri: 60, tone: "info", kicker: "Free agents",
       title: `Add ${a.name}${s.drop ? `, drop ${s.drop.asset.name}` : ""}`,
       text: `${dot((s.why || [])[0])} Bid about $${s.bid.mid} ($${s.bid.lo}–$${s.bid.hi}).${W.suggestions.length > 1 ? ` ${W.suggestions.length - 1} more suggested add${W.suggestions.length === 2 ? "" : "s"}.` : ""}`,
       href: "#/pickups", cta: "Free agents" });
     const r = (W.rising || []).find(x => x.asset.id !== a.id);
-    if (r) items.push({ pri: 45, tone: "info", kicker: "Rising on waivers", title: `${r.asset.name} is rising`,
+    if (r) items.push({ id: `rising:${wk}:${r.asset.id}`, pri: 45, tone: "info", kicker: "Rising on waivers", title: `${r.asset.name} is rising`,
       text: `${dot((r.rising_why || [])[0])} Bid about $${r.bid.mid}.`, href: "#/pickups", cta: "Free agents" });
   }
   if (O && (O.phases || []).length) {
@@ -347,28 +378,71 @@ async function homeTodo(me, feedP) {
     let done = {};
     try { done = JSON.parse(localStorage.getItem(key) || "{}"); } catch { /* private mode */ }
     O.phases.flatMap(p => p.items.map(i => ({ ...i, phase: p }))).filter(i => !done[i.id]).slice(0, 2).forEach((i, k) =>
-      items.push({ pri: 78 - k, tone: k ? "info" : "warn", kicker: `Offseason · ${i.phase.title}`, title: i.title, text: i.text, href: i.link || "#/offseason", cta: "Open" }));
+      items.push({ id: `off:${O.season}:${i.id}`, pri: 78 - k, tone: k ? "info" : "warn", kicker: `Offseason · ${i.phase.title}`, title: i.title, text: i.text, href: i.link || "#/offseason", cta: "Open" }));
   }
   if (C && C.events) {
     const e = C.events.find(e => daysUntil(e.date) >= 0 && daysUntil(e.date) <= 21 && !/^Trade deadline/.test(e.title));
-    if (e) items.push({ pri: 30, tone: "info", kicker: `Coming up · ${e.approx ? "around " : ""}${shortDate(e.date)}`, title: e.title, text: e.what, href: e.link || "#/calendar", cta: "Open" });
+    if (e) items.push({ id: `cal:${e.date}:${strHash(e.title)}`, pri: 30, tone: "info", kicker: `Coming up · ${e.approx ? "around " : ""}${shortDate(e.date)}`, title: e.title, text: e.what, href: e.link || "#/calendar", cta: "Open" });
   }
   const plan = loadPlan();
-  if (plan.length) items.push({ pri: 20, tone: "info", kicker: "Trade plan", title: `${plan.length} trade${plan.length === 1 ? "" : "s"} in your plan`,
+  if (plan.length) items.push({ id: `plan:${wk}:${plan.length}`, pri: 20, tone: "info", kicker: "Trade plan", title: `${plan.length} trade${plan.length === 1 ? "" : "s"} in your plan`,
     text: "See how they work together and which one to send first.", href: "#/plan", cta: "Plan" });
-  if (!items.some(i => !i.done)) items.push({ pri: 10, tone: "info", kicker: "Trade", title: "Look for a trade",
+  if (!items.some(i => !i.done)) items.push({ id: `trade:${wk}`, pri: 10, tone: "info", kicker: "Trade", title: "Look for a trade",
     text: "Teams whose needs fit yours, with packages to offer each.", href: "#/partners", cta: "Find trades" });
 
   items.sort((a, b) => b.pri - a.pri);
-  const lead = items.find(i => !i.done);
-  host.innerHTML = items.map((i, k) => `<article class="todo-item tone-${i.done ? "done" : i.tone}">
-      <div class="todo-body"><div class="kicker">${i.done ? "✓ " : ""}${esc(i.kicker)}</div><div class="todo-title">${esc(i.title)}</div>${i.text ? `<div class="todo-text">${esc(i.text)}</div>` : ""}</div>
-      <div class="todo-actions">${i.alt ? `<button type="button" data-alt="${k}" title="${esc(i.alt.title || "")}">${esc(i.alt.label)}</button>` : ""}
-      ${i.scroll ? `<button type="button" class="${i === lead ? "primary" : ""}" data-scroll="${i.scroll}">${esc(i.cta)}</button>`
-        : `<a class="btn${i === lead ? " primary" : ""}" href="${i.href}">${esc(i.cta)}</a>`}</div>
-    </article>`).join("");
-  $$("[data-scroll]", host).forEach(b => b.onclick = () => { const t = $(b.dataset.scroll); if (t) t.scrollIntoView({ behavior: "smooth", block: "start" }); });
-  $$("[data-alt]", host).forEach(b => b.onclick = () => items[+b.dataset.alt].alt.run());
+  todo.items = items;
+  todoRender();
+  host.removeAttribute("aria-live");  // announced once on load; ticks are announced by the focused button instead
+}
+
+function todoRender(focusId) {
+  const host = $("#todo");
+  if (!host) return;
+  const items = todo.items, open = items.filter(todoOpen), closed = items.filter(i => !todoOpen(i));
+  const k = i => items.indexOf(i);
+  const tick = (i, on) => i.id
+    ? `<button type="button" class="todo-check${on ? " on" : ""}" data-check="${esc(i.id)}" aria-pressed="${on}" aria-label="Done: ${esc(i.title)}" title="${on ? "Not done yet? Put it back" : "Done: check it off"}">${TICK}</button>`
+    : `<span class="todo-check on static" title="Nothing to do here">${TICK}</span>`;
+  const go = (i, cls) => i.scroll ? `<button type="button" class="${cls}" data-scroll="${k(i)}">${esc(i.cta)}</button>`
+    : `<a class="${cls}" href="${i.href}" data-go="${k(i)}">${esc(i.cta)}</a>`;
+  host.innerHTML = (open.length ? open.map((i, n) => `<article class="todo-item tone-${i.tone}">${tick(i, false)}
+      <div class="todo-main"><div class="todo-body"><div class="kicker">${esc(i.kicker)}</div><div class="todo-title">${esc(i.title)}</div>${i.text ? `<div class="todo-text">${esc(i.text)}</div>` : ""}</div>
+        <div class="todo-actions">${i.alt ? `<button type="button" data-alt="${k(i)}" title="${esc(i.alt.title || "")}">${esc(i.alt.label)}</button>` : ""}${go(i, n === 0 ? "btn primary" : "btn")}</div></div>
+    </article>`).join("")
+    : `<div class="todo-clear">${TICK}<div><b>All caught up</b><div class="muted small">New items show up here as news breaks and the week goes on. Meanwhile: <a href="#/partners">look for a trade</a>.</div></div></div>`)
+    + (closed.length ? `<div class="todo-done-h">Done <span>${closed.length}</span></div>${closed.map(i => `<article class="todo-item is-done${i.id ? " ticked" : ""}">${tick(i, true)}
+      <div class="todo-main"><div class="todo-body"><div class="kicker">${esc(i.kicker)}</div><div class="todo-title">${esc(i.title)}</div></div>${go(i, "todo-again")}</div>
+    </article>`).join("")}` : "");
+  if (focusId) { const b = [...host.querySelectorAll("[data-check]")].find(b => b.dataset.check === focusId); if (b) b.focus({ preventScroll: true }); }
+  host.onclick = e => {
+    const c = e.target.closest("[data-check]");
+    if (c) {
+      const id = c.dataset.check, on = !todo.done[id];
+      todoMark(id, on);
+      // From the keyboard, focus lands on the next open item's circle (or this one, back in the list).
+      const nextOpen = on && open[open.findIndex(i => i.id === id) + 1];
+      const focus = e.detail === 0 ? (nextOpen && nextOpen.id) || id : null;
+      const art = c.closest(".todo-item");
+      if (on && art && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        c.classList.add("on"); art.classList.add("leaving");
+        setTimeout(() => todoRender(focus), 260);
+      } else todoRender(focus);
+      return;
+    }
+    const g = e.target.closest("[data-go]");
+    if (g) { todoMark(items[+g.dataset.go].id, true); return; }  // the link goes on to its page
+    const s = e.target.closest("[data-scroll]");
+    if (s) {
+      const i = items[+s.dataset.scroll];
+      if (todoOpen(i)) { todoMark(i.id, true); todoRender(); }
+      const t = $(i.scroll);
+      if (t) t.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+      return;
+    }
+    const a = e.target.closest("[data-alt]");
+    if (a) { const i = items[+a.dataset.alt]; todoMark(i.id, true); i.alt.run(); }
+  };
 }
 
 // The side cards: matchup, season, coming up.
@@ -486,7 +560,12 @@ async function dashFeed(pending) {
     }).join("")}</div>`;
   host.innerHTML = head + body;
   const btn = $("#feed-seen");
-  if (btn) btn.onclick = async () => { btn.disabled = true; await api("/api/feed/seen", { method: "POST" }); dashFeed(); toast("Marked as seen"); };
+  if (btn) btn.onclick = async () => {
+    btn.disabled = true;
+    await api("/api/feed/seen", { method: "POST" });
+    dashFeed(); toast("Marked as seen");
+    if (todo.feedId && !todo.done[todo.feedId]) { todoMark(todo.feedId, true); todoRender(); }
+  };
 }
 
 // Header: when the data was last rebuilt, and a prompt when the server has newer data.
@@ -1121,6 +1200,7 @@ async function viewSettings() {
       <p class="muted small">Scale all pick values in a round to match how your league values picks (e.g. 1.2 = 20% higher than market).</p>
       <button class="primary" id="s-save-val">Save valuation settings</button>
     </div>
+    <div class="card" id="s-phone"><h2>Open on your phone</h2><p class="muted small">Checking…</p></div>
     <div class="card"><h2>Appearance</h2>
       <div class="seg" role="group" aria-label="Color theme" id="s-theme">${[["", "Match my device"], ["light", "Light"], ["dark", "Dark"]].map(([v, l]) =>
         `<button type="button" data-theme-set="${v}" aria-pressed="false">${l}</button>`).join("")}</div>
@@ -1132,7 +1212,6 @@ async function viewSettings() {
         <tr><td><kbd>Esc</kbd></td><td>Close search or a tooltip</td></tr>
         <tr><td><kbd>←</kbd> <kbd>→</kbd> <kbd>Space</kbd></td><td>In a Wrapped recap: back, next, pause</td></tr>
       </tbody></table></div>
-    <div class="card" id="s-phone"><h2>Open on your phone</h2><p class="muted small">Checking…</p></div>
     <div class="card" id="s-health"><h2>Data health</h2><p class="muted small">Checking…</p></div>
   </div>`;
 }
@@ -2563,6 +2642,44 @@ const pName = (x, name = x.name) => {
   return /^\d+$/.test(id) && !["K", "DEF", "PICK"].includes(x.pos) ? playerLink(id, name) : esc(name);
 };
 
+// His contract: how long he's locked in with his team, what he becomes when it ends, the money,
+// and the app's odds he's elsewhere next season. From OverTheCap (via nflverse); money in millions.
+Object.assign(HELP, {
+  leaveOdds: "The app's estimate of the chance he's on a different NFL team next season, from his contract, age and role: a deal that ends (productive starters are usually extended or tagged, so they score lower), an aging veteran his team could release cheaply, or a backup heading to free agency. The breakout model uses the same numbers.",
+  capTable: "His cap hit each season through the end of the deal, and what releasing him before that season would do: the dead money (bonus already paid out plus guaranteed salary) stays on the team's cap, and the rest is saved. Big savings on an older player make a release, and so a new team, more likely.",
+});
+const CONTRACT_END = { option: "Team option", ufa: "Free agent", rfa: "Restricted FA", erfa: "Exclusive rights", expired: "Ended" };
+const money = v => v == null || v === 0 ? "–" : `$${v >= 10 ? v.toFixed(1) : v.toFixed(2)}M`;
+function contractCard(P) {
+  const C = P.contract, a = P.player;
+  if (!C) return `<div class="card" id="pl-contract"><h2>Contract</h2><p class="muted">${a.nfl_team && a.nfl_team !== "FA"
+    ? "No contract on file for him in OverTheCap's data." : "He isn't on an NFL team right now, so there's no contract to show."}</p></div>`;
+  const left = C.left > 1 ? `${C.left} seasons left, counting this one` : C.left === 1 ? "this is the last season" : "already over";
+  const odds = C.leave_p != null ? Math.round(C.leave_p * 100) : null;
+  const draft = C.draft.round ? `He was drafted in ${C.draft.year}, round ${C.draft.round} (${ord(C.draft.pick)} overall).` : C.draft.year ? "" : "He went undrafted.";
+  const more = C.deal === "Extension" ? " more" : "";  // an extension's years come after the deal it extends
+  const deal = [C.deal, C.signed ? `signed in ${C.signed}` : "", C.team ? `with the ${C.team}` : "", C.years ? `for ${C.years}${more} year${C.years === 1 ? "" : "s"}` : ""].filter(Boolean).join(" ");
+  const cap = C.cap.length ? `<div class="scroll"><table data-nosort class="cap-table"><thead><tr><th>Season</th><th class="num">Cap hit</th><th class="num">Guaranteed</th>
+      <th class="num">${hint("Dead", HELP.capTable)}</th><th class="num">Saved</th></tr></thead><tbody>
+      ${C.cap.map(r => `<tr><td>${r.season}${r.season === C.season ? ' <span class="muted small">now</span>' : ""}</td><td class="num">${money(r.cap)}</td><td class="num">${money(r.gtd)}</td>
+        <td class="num">${r.dead == null ? '<span class="muted">–</span>' : money(r.dead)}</td>
+        <td class="num ${r.save > 0 ? "warn-txt" : ""}">${r.save == null ? '<span class="muted">–</span>' : r.save > 0 ? money(r.save) : "none"}</td></tr>`).join("")}</tbody></table></div>
+      <p class="muted small">Dead and Saved: what releasing him before that season would leave on his team's cap, and what it would save.</p>` : `<p class="muted small">No season-by-season cap numbers yet.</p>`;
+  const past = C.history.length > 1 ? `<h3>Every deal</h3><ul class="deal-list">${C.history.map(h => `<li${h.current ? ' class="now"' : ""}><b>${h.signed || "–"}</b> ${esc(h.deal)}${h.team ? ` · ${esc(h.team)}` : ""}${h.years ? ` · ${h.years} yr${h.years === 1 ? "" : "s"}` : ""}${h.current ? ' <span class="badge acc-Likely">current</span>' : ""}</li>`).join("")}</ul>` : "";
+  return `<div class="card" id="pl-contract">
+    <div class="card-head"><h2>Contract</h2><span class="muted small">OverTheCap</span></div>
+    <div class="tiles">
+      <div class="tile"><div class="k">Signed through</div><div class="v">${C.end ?? "–"}</div><div class="d muted">${left}</div></div>
+      <div class="tile"><div class="k">Average a year</div><div class="v">${money(C.apy)}</div><div class="d muted">${money(C.gtd)} guaranteed</div></div>
+      ${C.status ? `<div class="tile"><div class="k">When it ends</div><div class="v">${CONTRACT_END[C.status.kind]}</div><div class="d muted">${C.status.kind === "expired" ? `after ${C.end}` : `in ${C.status.year}`}</div></div>` : ""}
+      ${odds != null ? `<div class="tile"><div class="k">${hint("Elsewhere next year", HELP.leaveOdds)}</div><div class="v ${odds >= 50 ? "delta-neg" : odds >= 25 ? "warn-txt" : ""}">${odds}%</div><div class="d muted">chance he's on another team</div></div>` : ""}
+    </div>
+    <p class="contract-line">${deal ? `${esc(deal)}. ` : ""}${C.status ? esc(C.status.text) : ""} ${draft}</p>
+    ${C.leave_why ? `<p class="small contract-why"><b>Next season:</b> ${esc(C.leave_why)}.</p>` : ""}
+    <details class="note-fold contract-more"><summary>Cap hits, what a release would save${C.history.length > 1 ? ", and every deal" : ""}</summary>${cap}${past}</details>
+  </div>`;
+}
+
 async function viewPlayer(pid) {
   const P = await api(`/api/player/${encodeURIComponent(pid)}`);
   const a = P.player, o = P.outlook;
@@ -2581,6 +2698,7 @@ async function viewPlayer(pid) {
       </div></div>
     ${a.notes && a.notes.length ? `<ul class="notes">${a.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
   </div>
+  ${contractCard(P)}
   <div class="card" id="pl-stats"><h2>Season stats</h2><p class="muted">Loading…</p></div>
   <div class="card" id="pl-moves"><h2>History in this league</h2><p class="muted">Loading…</p></div>
   <div class="grid g2">
