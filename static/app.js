@@ -15,10 +15,15 @@ window.addEventListener("unhandledrejection", e => { document.body.dataset.jsErr
 const state = { ov: null, trade: { a: null, b: null, aGives: [], bGives: [] }, teamCache: {}, cache: {} };
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" }, ...opts,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      headers: { "Content-Type": "application/json" }, ...opts,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+  } catch {  // the browser never got an answer: the server is stopped, or this device lost the network
+    throw new Error("Can't reach the Front Office server. Check that it's running (.\\run.ps1) and that this device is on the same network, then try again.");
+  }
   if (!res.ok) {
     let msg = res.statusText;
     try { msg = (await res.json()).detail || msg; } catch {}
@@ -293,13 +298,15 @@ async function homeTodo(me, feedP) {
   if (D && D.deadline && D.deadline.open && (D.deadline.dates || []).length) {
     const d = D.deadline.dates[0], days = daysUntil(d);
     if (days >= 0 && days <= 28) {
-      const top = D.players[0], buyer = top && (top.buyers || [])[0];
+      const top = D.players[0], buyer = top && (top.buyers || [])[0], ask = buyer && (buyer.asks || [])[0];
       items.push({ pri: days <= 7 ? 100 : 70, tone: days <= 7 ? "urgent" : "warn",
         kicker: `Trade deadline · ${shortDate(d)} · ${whenTxt(d)}`,
         title: top ? `Sell ${top.name}${buyer ? ` to ${buyer.manager}` : ""} before the deadline` : "The trade deadline is coming up",
-        text: top ? `${dot((top.reasons || [])[0])} Your sell list has ${D.players.length} player${D.players.length === 1 ? "" : "s"}${D.players.length > 1 ? `, also ${names(D.players.slice(1, 3).map(p => p.name))}` : ""}.`
+        text: top ? `${ask ? `Ask for ${names(ask.get.map(a => a.name))}: ${pct(ask.gain_pct, 0)} for you, about ${ask.acceptance}% they accept. ` : ""}${dot((top.reasons || [])[0])} Your sell list has ${D.players.length} player${D.players.length === 1 ? "" : "s"}${D.players.length > 1 ? `, also ${names(D.players.slice(1, 3).map(p => p.name))}` : ""}.`
           : "Nobody on your roster is flagged to sell, so it's a good week to buy from rebuilders.",
-        href: "#/deadline", cta: top ? "See the sell list" : "Deadline" });
+        href: "#/deadline", cta: top ? "See the sell list" : "Deadline",
+        alt: ask ? { label: "Open the deal", title: "Load this trade into the evaluator",
+          run: () => openInEvaluator({ b: buyer.roster_id, aGives: [{ kind: "player", id: top.id }], bGives: ask.get.map(a => ({ kind: a.kind, id: a.id })) }) } : null });
     }
   }
   if (L && L.week && L.is_me) {
@@ -317,7 +324,7 @@ async function homeTodo(me, feedP) {
   }
   if (F && !F.baseline && F.items.length) {
     const count = k => F.items.filter(x => x.kind === k).length;
-    const inj = F.items.filter(x => x.kind === "injury" && x.mine).length;
+    const inj = count("injury");  // the feed only reports injuries on your own roster
     const parts = [["injury", "injury update", "injury updates"], ["value", "value move", "value moves"], ["trade", "trade", "trades"],
       ["available", "newly available player", "newly available players"], ["breakout", "new breakout flag", "new breakout flags"], ["move", "notable add", "notable adds"]]
       .map(([k, one, many]) => [count(k), one, many]).filter(([c]) => c).map(([c, one, many]) => `${c} ${c === 1 ? one : many}`);
@@ -354,12 +361,14 @@ async function homeTodo(me, feedP) {
 
   items.sort((a, b) => b.pri - a.pri);
   const lead = items.find(i => !i.done);
-  host.innerHTML = items.map(i => `<article class="todo-item tone-${i.done ? "done" : i.tone}">
+  host.innerHTML = items.map((i, k) => `<article class="todo-item tone-${i.done ? "done" : i.tone}">
       <div class="todo-body"><div class="kicker">${i.done ? "✓ " : ""}${esc(i.kicker)}</div><div class="todo-title">${esc(i.title)}</div>${i.text ? `<div class="todo-text">${esc(i.text)}</div>` : ""}</div>
+      <div class="todo-actions">${i.alt ? `<button type="button" data-alt="${k}" title="${esc(i.alt.title || "")}">${esc(i.alt.label)}</button>` : ""}
       ${i.scroll ? `<button type="button" class="${i === lead ? "primary" : ""}" data-scroll="${i.scroll}">${esc(i.cta)}</button>`
-        : `<a class="btn${i === lead ? " primary" : ""}" href="${i.href}">${esc(i.cta)}</a>`}
+        : `<a class="btn${i === lead ? " primary" : ""}" href="${i.href}">${esc(i.cta)}</a>`}</div>
     </article>`).join("");
   $$("[data-scroll]", host).forEach(b => b.onclick = () => { const t = $(b.dataset.scroll); if (t) t.scrollIntoView({ behavior: "smooth", block: "start" }); });
+  $$("[data-alt]", host).forEach(b => b.onclick = () => items[+b.dataset.alt].alt.run());
 }
 
 // The side cards: matchup, season, coming up.
@@ -2566,7 +2575,9 @@ async function viewPlayer(pid) {
         <div class="stat"><div class="k">Dynasty value</div><div class="v">${fmt(a.value)}</div></div>
         <div class="stat"><div class="k">Win-now</div><div class="v">${fmt(a.redraft)}</div></div>
         ${a.breakout ? `<div class="stat"><div class="k">${hint("Breakout", HELP.breakout)}</div><div class="v">${a.breakout}</div></div>` : ""}
-        ${P.owner && !P.is_mine ? `<button class="primary" onclick='openInEvaluator(${JSON.stringify({ b: P.owner_rid, aGives: [], bGives: [{ kind: "player", id: a.id }] })})'>Trade for him</button>` : ""}
+        ${P.owner && !P.is_mine ? `<button class="primary" onclick='openInEvaluator(${JSON.stringify({ b: P.owner_rid, aGives: [], bGives: [{ kind: "player", id: a.id }] })})'>Trade for him</button>`
+          : P.is_mine ? `<button class="primary" onclick='openInEvaluator(${JSON.stringify({ b: null, aGives: [{ kind: "player", id: a.id }], bGives: [] })})' title="Open the trade evaluator with him on your side">Shop him</button>`
+          : `<a class="btn primary" href="#/pickups" title="His suggested bid and who to drop">Free agents</a>`}
       </div></div>
     ${a.notes && a.notes.length ? `<ul class="notes">${a.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
   </div>

@@ -193,13 +193,15 @@ async function route() {
   state.crumb = null;
   let html;
   try { html = await fn(...m.slice(1)); }
-  catch (e) { html = `<div class="warnbox">${esc(e.message)}</div>`; }
+  catch (e) { html = `<div class="warnbox load-error"><b>This page didn't load.</b> ${esc(e.message)} <button type="button" onclick="route()">Try again</button></div>`; }
   clearTimeout(skel);
   if (nav.token !== token) return;  // you moved on while this page was loading
   view.classList.toggle("enter", fresh);  // a new page fades in; a refresh of the same one doesn't
   view.innerHTML = pageTop(L) + html;
   makeSortable(view);
   foldIntro(view, L.mode ? L.mode[0] : h.replace(/\/\d+.*$/, ""));
+  const modes = view.querySelector(".modes"), onMode = modes && modes.querySelector(".mode.on");
+  if (onMode && modes.scrollWidth > modes.clientWidth) modes.scrollLeft = onMode.offsetLeft - modes.offsetLeft - 12;  // phones: the current view's pill in sight
   if (fresh) {
     if (restoreY != null) window.scrollTo(0, restoreY);
     if (nav.ready) view.focus({ preventScroll: true });  // screen readers and keyboards start at the new page
