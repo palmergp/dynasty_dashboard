@@ -2816,7 +2816,7 @@ Object.assign(HELP, {
   ask: "The best package of theirs that works for both sides: you gain at least 3% in team-context value, they'd accept about 45%+ of the time, and (when possible) it doesn't weaken their lineup for the rest of the season.",
   dropPct: "Today's DynastyProcess value vs. his highest value in the last 4 months.",
   roleShare: "Share of his team's opportunities at his position (targets and carries; pass attempts and runs for QBs) over his last 3 games vs. the season.",
-  strength: "Projected value of each team's best starting lineup that year, if nobody trades. Players age along the age curves; picks become rookies after their draft.",
+  strength: "Expected points per week of each team's best starting lineup that year, if nobody trades. Each player's projected dynasty value that year (along the age curves) becomes points the way it does for players at his position, value and age this season, in this league's scoring; Now uses redraft values. Weeks a player doesn't play count as 0, so backups project near 0. Picks become rookies after their draft, at whichever position helps that lineup most.",
   priceIndex: "How much more (or less) market value managers got back when they traded this kind of asset away, at trade-day values. Positive = this league pays above market for it.",
   pickIndex: "A pick's value that month compared with its own average over its last 11 months before the draft, averaged over past draft classes. Values are what the pick would buy in players.",
 });
@@ -2913,16 +2913,16 @@ async function viewFuture() {
     for (let i = 1; i < n; i++) if (S.gap[i] > S.gap[closest]) closest = i;
     headline = S.first_playoff_year === "Now" ? "Your lineup is already above the playoff line."
       : S.first_playoff_year ? `If nothing changes, you reach the playoff line in <b>${esc(S.first_playoff_year)}</b>.`
-      : `If nothing changes, you don't reach the playoff line within ${n - 1} years. Closest: <b>${esc(F.years[closest])}</b>, ${fmt(-S.gap[closest])} of lineup value short.`;
+      : `If nothing changes, you don't reach the playoff line within ${n - 1} years. Closest: <b>${esc(F.years[closest])}</b>, ${ppw(-S.gap[closest])} points a week short.`;
   }
   return `<div class="card"><h1>Rebuild timeline</h1>
-    <p class="muted">Every team's projected ${hint("lineup strength", HELP.strength)} over the next ${n - 1} years if nobody trades. Players follow the age curves (expected value, including falling out of the league).
-      Draft picks become rookies after their draft. The playoff line is the ${F.playoff_teams}th-best team that year. Dynasty values price in the future, so treat ranks as a guide to who will be good when, not as exact standings.</p>
+    <p class="muted">Every team's projected ${hint("lineup strength", HELP.strength)} over the next ${n - 1} years if nobody trades, in expected points a week. Players follow the age curves (expected value, including falling out of the league), and each value becomes points the way it does for players at that position, value and age this season. A backup projects near 0, so a team needs real starters, two QBs in superflex.
+      Draft picks become rookies after their draft. The playoff line is the ${F.playoff_teams}th-best team that year. Treat ranks as a guide to who will be good when, not as exact standings.</p>
     ${S ? `<p>${headline}</p><div class="tiles">${F.years.map((y, i) => `<div class="tile ${me.rank[i] <= F.playoff_teams ? "mine" : ""}"><div class="k">${esc(y)}</div><div class="v">#${me.rank[i]}</div>
-      <div class="d muted">${S.gap[i] >= 0 ? `${fmt(S.gap[i])} above` : `${fmt(-S.gap[i])} below`} the playoff line</div></div>`).join("")}</div>` : ""}
+      <div class="d muted">${S.gap[i] >= 0 ? `${ppw(S.gap[i])} pts above` : `${ppw(-S.gap[i])} pts below`} the playoff line</div></div>`).join("")}</div>` : ""}
   </div>
   <div class="card" id="fu-target"></div>
-  <div class="card"><h2>Lineup strength by year</h2><div id="fu-legend"></div><div id="fu-line"></div><p class="muted small">Highlighted: you, the playoff line, and the teams projected on top in ${esc(F.years[y2])}.</p></div>
+  <div class="card"><h2>Points a week by year</h2><div id="fu-legend"></div><div id="fu-line"></div><p class="muted small">Highlighted: you, the playoff line, and the teams projected on top in ${esc(F.years[y2])}.</p></div>
   <div class="card"><h2>All teams</h2><div class="scroll"><table>
     <thead><tr><th>Team</th>${F.years.map(y => `<th class="num">${esc(y)}</th>`).join("")}<th class="num">Franchise value ${esc(F.years[y2])}</th></tr></thead>
     <tbody>${F.teams.map(t => `<tr class="${t.is_me ? "me" : ""}"><td><b>${esc(t.manager)}</b> ${windowBadge(t.window)}</td>
@@ -2930,7 +2930,8 @@ async function viewFuture() {
       <td class="num">${compact(t.franchise[y2])}</td></tr>`).join("")}</tbody></table></div></div>
   ${me ? `<div class="grid g2">
     <div class="card"><h2>Your core in ${esc(F.years[y2])}</h2><table data-nosort><thead><tr><th>Player</th>${F.years.map(y => `<th class="num">${esc(y)}</th>`).join("")}</tr></thead>
-      <tbody>${me.core.map(c => `<tr><td>${posBadge(c.pos)} ${playerLink(c.id, c.name)} <span class="muted small">${c.age ?? ""}</span></td>${c.path.map(v => `<td class="num">${fmt(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
+      <tbody>${me.core.map(c => `<tr><td>${posBadge(c.pos)} ${playerLink(c.id, c.name)} <span class="muted small">${c.age ?? ""}</span></td>${c.path.map((v, i) => `<td class="num">${fmt(v)}${c.pts ? `<div class="muted small">${ppw(c.pts[i])} pts</div>` : ""}</td>`).join("")}</tr>`).join("")}</tbody></table>
+      <p class="muted small">Projected dynasty value, and below it ${hint("points a week", HELP.ppw)}.</p></div>
     <div class="card"><h2>Your picks</h2><table data-nosort><thead><tr><th>Pick</th>${F.years.map(y => `<th class="num">${esc(y)}</th>`).join("")}</tr></thead>
       <tbody>${me.picks.map(p => `<tr><td>${esc(p.name)}</td>${p.path.map(v => `<td class="num">${fmt(v)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${n + 1}" class="muted">No picks.</td></tr>`}</tbody></table>
       <p class="muted small">A pick keeps its value until its draft, then ages like a typical rookie.</p></div>
@@ -2951,7 +2952,7 @@ function drawFuture(F) {
   series.push({ id: "line", label: "Playoff line", values: F.playoff_line, highlight: true, color: "var(--series-4)" });
   $("#fu-legend").innerHTML = legendHTML([...series.filter(s => s.highlight).map(s => ({ label: s.label, color: s.color })), { label: "Other teams", color: "var(--context-line)" }]);
   const markers = dates.map((d, i) => ({ date: d, label: F.years[i] }));
-  const draw = () => lineChart(host, { dates, series, markers, hideMonths: true, format: compact, height: 300, title: "Projected lineup strength" });
+  const draw = () => lineChart(host, { dates, series, markers, hideMonths: true, format: compact, height: 300, title: "Projected points a week" });
   draw();
   onResize(draw);
 }
@@ -3044,7 +3045,7 @@ async function runCounter() {
 
 // ---------------------------------------------------------------- target year, calculators, checks, impact, message, recap, roster room
 Object.assign(HELP, {
-  yearGain: "How much your best starting lineup's projected value goes up in that year (players along their expected value, picks as rookies after their draft).",
+  yearGain: "How much your best starting lineup's expected points per week go up in that year (players along their expected value, picks as rookies after their draft). Deals never leave you fewer starting-caliber QBs that year than you need.",
   todayCost: "Your gain or loss in team-context value today. Building for a later year usually costs a little now; deals here cost at most 10%.",
   calcLean: "Average of (your side's result on KeepTradeCut − result on DynastyProcess) over a manager's trades, at trade-day values. A manager who trusts one calculator accepts deals that look fine on it, so their trades look better on that one.",
   vsPeersBack: "Change in value over the period divided by the median change of players at the same position and value level on the same date. +5% = did 5% better than similar players.",
@@ -3074,14 +3075,14 @@ async function loadTarget(F, year) {
   try { T = await cachedApi(`target:${year}`, `/api/target?year=${year}`); }
   catch (e) { host.innerHTML = head + `<div class="warnbox">${esc(e.message)}</div>`; return; }
   if (!$("#fu-target")) return;
-  const line = n => `${n >= 0 ? `${fmt(n)} above` : `${fmt(-n)} below`} the line`;
+  const line = n => `${n >= 0 ? `${ppw(n)} pts above` : `${ppw(-n)} pts below`} the line`;
   const assets = (xs, show) => xs.map(a => `${a.kind === "player" ? posBadge(a.pos) + " " : ""}${pName(a)} <span class="muted small">${fmt(a.value)}${show ? ` → ${fmt(a.then)} in ${T.year}` : ""}</span>`).join("<br>");
   host.innerHTML = head + `<p>In <b>${T.year}</b> you're projected <b>#${T.rank}</b>, ${line(T.gap)} (the ${T.playoff_teams}th-best lineup).</p>
     ${T.deals.length ? `<div class="scroll"><table data-nosort><thead><tr><th>Partner</th><th>You give</th><th>You get</th>
       <th class="num">${hint(`Lineup ${T.year}`, HELP.yearGain)}</th><th class="num">Rank after</th><th class="num">${hint("Today", HELP.todayCost)}</th><th class="num">They accept</th><th></th></tr></thead>
       <tbody>${T.deals.map(d => `<tr><td><a href="#/team/${d.roster_id}">${esc(d.manager)}</a> ${windowBadge(d.window)}</td>
         <td>${assets(d.give, true)}</td><td>${assets(d.get, true)}</td>
-        <td class="num delta-pos">+${fmt(d.gain)}</td>
+        <td class="num delta-pos">+${ppw(d.gain)} pts</td>
         <td class="num"><b>#${d.rank_after}</b><div class="muted small">${line(d.gap_after)}</div></td>
         <td class="num ${signCls(d.gain_pct)}">${pct(d.gain_pct, 0)}</td><td class="num">~${d.acceptance}%</td>
         <td><button onclick='openInEvaluator(${JSON.stringify({ b: d.roster_id, aGives: d.give.map(a => ({ kind: a.kind, id: a.id })), bGives: d.get.map(a => ({ kind: a.kind, id: a.id })) })})'>Open in evaluator</button></td></tr>`).join("")}</tbody></table></div>`
@@ -3541,6 +3542,59 @@ async function viewCalendar() {
     || '<div class="card"><p class="muted">Nothing on the calendar yet.</p></div>'}`;
 }
 
+// ---------------------------------------------------------------- roster after a set of trades
+// A year's projected starting lineup before and after, a draft target for each pick, the rest
+// of the roster and what left. V is one roster view from the server (future.roster_view).
+Object.assign(HELP, {
+  ppw: "Expected fantasy points per week in this league's scoring. A player's projected dynasty value that year (along the age curves) becomes points the way it does for players at his position, value and age this season. Weeks a player doesn't play count as 0, so a backup projects near 0, and late in a career there's a growing chance he's done. This season uses redraft values. A rough guide: injuries and breakouts aren't in it.",
+  draftTargets: "Each pick drafted by then plays as a rookie at the position that adds most to that year's lineup: that's its target. The projection is a typical rookie's at that pick's value, so a hit does better and a bust worse. Hit rates come from past rookie classes. Prospect names are KeepTradeCut's devy rankings, from about where the pick is projected to land (# = rank in the class); who's really there is a guess, and Draft › Prep has the mock drafts.",
+  startingQb: "A QB projected to score at least as much as the 30th-best QB does now: roughly an NFL starter. Plans never leave you fewer of these than your lineup needs (two in superflex) unless you already have fewer. A pick counts when the plan has you draft a QB with it.",
+  franchiseChange: "Franchise score: everything you own (players, and picks in the next 3 drafts) at today's values, vs. the league average (100). Trades move value between teams, so the average doesn't change. A proposed plan gives up 5 points at most.",
+});
+const SLOT_SHORT = s => String(s).replace("SUPER_FLEX", "SF").replace("WRRB_FLEX", "W/R").replace("REC_FLEX", "W/T").replace("FLEX", "Flex");
+const ppw = v => (v == null ? "–" : (+v).toFixed(1));
+const newBadge = e => (e && e.new ? ' <span class="badge acc-Likely">new</span>' : "");
+function rosterViewHTML(V) {
+  const when = V.year === "Now" ? "this season" : `in ${esc(V.year)}`;
+  const who = e => e.kind === "pick" ? `${esc(e.name)} <span class="muted small">as a ${esc(e.pos)}</span>` : `${posBadge(e.pos)} ${pName(e)}`;
+  const was = e => `${esc(e.name)}${e.kind === "pick" ? ` (${esc(e.pos)})` : ""}, ${ppw(e.pts)}`;
+  const key = e => `${e.kind}:${e.id}`;
+  const starting = new Set(V.slots.filter(s => s.after).map(s => key(s.after)));
+  const lineup = V.slots.map(s => {
+    const a = s.after, b = s.before, moved = b && !starting.has(key(b));  // only who loses a starting spot
+    return `<tr${a && a.new ? ' class="ra-new"' : ""}><td class="ra-slot">${esc(SLOT_SHORT(s.slot))}</td>
+      <td>${a ? who(a) : '<span class="muted">nobody</span>'}${newBadge(a)}${a && a.age != null ? ` <span class="muted small">age ${Math.floor(a.age)}</span>` : ""}
+        ${moved ? `<div class="muted small">instead of ${was(b)}</div>` : ""}</td>
+      <td class="num">${a ? ppw(a.pts) : "–"}</td></tr>`;
+  }).join("");
+  const q = V.qb;
+  const qbs = `${hint("Starting-caliber QBs", HELP.startingQb)}: <b>${q.after}</b>${q.after !== q.before ? ` (${q.before} without it)` : ""} of ${q.need} needed${q.from_picks ? `, ${q.from_picks} from the draft` : ""}.`;
+  const plays = V.picks.filter(p => p.plays), later = V.picks.filter(p => !p.plays);
+  const target = p => {
+    if (!p.target) return `<li><b>${esc(p.name)}</b>${newBadge(p)}: best player available. Your lineup ${when} is set without him.</li>`;
+    const inst = (p.instead || []).filter(x => x.name !== p.name);
+    const parts = [`Draft a ${posBadge(p.target)}: he'd start at ${esc(SLOT_SHORT(p.slot))} ${when}, about ${ppw(p.pts)} points a week${inst.length ? ` (instead of ${inst.map(was).join("; ")})` : ""}.`];
+    if (p.hit) parts.push(`${Math.round(p.hit.hit)}% of round-${p.round} rookie ${esc(p.target)}s became fantasy starters within three years.`);
+    if (p.prospects && p.prospects.length) parts.push(`${esc(p.target)}s ranked around this pick in the ${p.season} class: ${p.prospects.map(x => `${esc(x.name)} (#${x.rank})`).join(", ")}.`);
+    return `<li><b>${esc(p.name)}</b>${newBadge(p)}. ${parts.join(" ")}</li>`;
+  };
+  const targeted = plays.filter(p => p.target), free = plays.filter(p => !p.target);
+  return `<div class="ra">
+    <p class="small">${hint("Projected starting lineup", HELP.ppw)} ${when}: <b>${ppw(V.points[0])} → ${ppw(V.points[1])}</b> points a week. ${qbs}</p>
+    <div class="scroll"><table data-nosort class="ra-lineup"><thead><tr><th>Slot</th><th>Starter</th><th class="num">Pts/wk</th></tr></thead><tbody>${lineup}</tbody></table></div>
+    <h3>${hint("Draft targets", HELP.draftTargets)}</h3>
+    ${targeted.length ? `<ul class="ra-picks">${targeted.map(target).join("")}</ul>` : ""}
+    ${free.length ? `<p class="small">${targeted.length ? "The rest" : "Your picks"}: best player available, since your lineup ${when} is set without them: ${free.map(p => `<b>${esc(p.name)}</b>${newBadge(p)}`).join(", ")}.</p>` : ""}
+    ${plays.length ? "" : `<p class="muted small">None of your picks is drafted by then.</p>`}
+    ${later.length ? `<p class="muted small">Drafted after ${V.year === "Now" ? "this season" : esc(V.year)}, so no help that year: ${later.map(p => esc(p.name)).join(", ")}. Trade capital, or keep them for later.</p>` : ""}
+    <details class="note-fold"><summary>The rest of your roster (${V.bench.length})</summary>
+      <div class="scroll"><table data-nosort><thead><tr><th>Player</th><th class="num">${V.year === "Now" ? "Age" : `Age in ${esc(V.year)}`}</th><th class="num">${hint("Pts/wk", HELP.ppw)}</th><th class="num">Value now</th></tr></thead>
+        <tbody>${V.bench.map(e => `<tr><td>${posBadge(e.pos)} ${pName(e)}${newBadge(e)}</td><td class="num">${e.age != null ? Math.floor(e.age) : "–"}</td><td class="num">${ppw(e.pts)}</td><td class="num">${fmt(e.value)}</td></tr>`).join("")}</tbody></table></div></details>
+    ${V.gone.length ? `<details class="note-fold"><summary>Traded away (${V.gone.length})</summary>
+      <p class="small">${V.gone.map(g => `${g.kind === "player" ? posBadge(g.pos) + " " : ""}${pName(g)} <span class="muted">${fmt(g.value)}</span>`).join(" · ")}</p></details>` : ""}
+  </div>`;
+}
+
 // ---------------------------------------------------------------- trade plan
 // The plan lives in this browser (per league): a list of { b, aGives, bGives } with you as Team A.
 const planKey = () => `plan:${state.ov?.config?.league_id || ""}`;
@@ -3558,7 +3612,7 @@ async function viewPlan() {
     return head + `<div class="card"><p class="muted">Your plan is empty. Build a trade in <a href="#/trade">Evaluate</a> and click <b>Add to trade plan</b>, or let the app propose one below.</p></div>` + proposeCard(state.planGoal || "1");
   }
   const R = await api("/api/plan", { method: "POST", body: { trades: plan.map(t => ({ b_rid: t.b, a_gives: t.aGives, b_gives: t.bGives })) } });
-  setTimeout(() => wirePlan(plan), 0);
+  setTimeout(() => wirePlan(plan, R), 0);
   const list = xs => xs.map(a => `${a.kind === "player" ? posBadge(a.pos) + " " : ""}${pName(a)} <span class="muted small">${fmt(a.value)}</span>`).join("<br>") || '<span class="muted small">nothing</span>';
   // Only show a change that's visible at the displayed precision.
   const arrow = (b, a, f = fmt, better = (x, y) => x > y) => `${f(b)} → <b>${f(a)}</b>${f(a) !== f(b) ? ` <span class="small ${better(a, b) ? "delta-pos" : "delta-neg"}">${a - b > 0 ? "+" : ""}${f(a - b)}</span>` : ""}`;
@@ -3570,8 +3624,9 @@ async function viewPlan() {
   <div class="tiles" style="margin:0 0 16px">
     <div class="tile"><div class="k">Market value</div><div class="v">${R.total.get - R.total.give >= 0 ? "+" : ""}${fmt(R.total.get - R.total.give)}</div><div class="d muted">${fmt(R.total.get)} in · ${fmt(R.total.give)} out</div></div>
     <div class="tile"><div class="k">Team-context gain</div><div class="v ${signCls(R.total.gain)}">${R.total.gain >= 0 ? "+" : ""}${fmt(R.total.gain)}</div><div class="d muted">sum over the trades</div></div>
+    ${franchiseTile(R.franchise)}
     ${T.years.slice(1).map((y, i) => `<div class="tile ${T.rank[1][i + 1] <= T.playoff_teams ? "mine" : ""}"><div class="k">${esc(y)} rank</div><div class="v">#${T.rank[0][i + 1]} → #${T.rank[1][i + 1]}</div>
-      <div class="d muted">lineup ${compact(T.strength[0][i + 1])} → ${compact(T.strength[1][i + 1])}</div></div>`).join("")}
+      <div class="d muted">${ppw(T.strength[0][i + 1])} → ${ppw(T.strength[1][i + 1])} points a week</div></div>`).join("")}
   </div>
   <div class="card"><h2>Trades, in order</h2>
     <div class="scroll"><table data-nosort><thead><tr><th>#</th><th>With</th><th>You give</th><th>You get</th><th class="num">Market</th><th class="num">Your gain</th><th class="num">They accept</th><th></th></tr></thead>
@@ -3583,9 +3638,9 @@ async function viewPlan() {
           <button data-edit="${i}">Edit</button> <button data-remove="${i}">Remove</button></td></tr>`).join("")}</tbody></table></div>
     <div class="row"><button id="plan-clear">Clear plan</button><span class="muted small">Edit opens the trade in Evaluate and takes it out of the plan; add it back when you're done.</span></div></div>
   <div class="grid g2">
-    <div class="card"><h2>Rebuild timeline</h2><table data-nosort><thead><tr><th>Year</th><th class="num">Lineup strength</th><th class="num">Rank</th><th class="num">Playoff line</th></tr></thead>
-      <tbody>${T.years.map((y, i) => `<tr><td><b>${esc(y)}</b></td><td class="num">${arrow(T.strength[0][i], T.strength[1][i], compact)}</td>
-        <td class="num">#${T.rank[0][i]} → <b>#${T.rank[1][i]}</b></td><td class="num">${compact(T.playoff_line[i])}</td></tr>`).join("")}</tbody></table>
+    <div class="card"><h2>Rebuild timeline</h2><table data-nosort><thead><tr><th>Year</th><th class="num">${hint("Points a week", HELP.strength)}</th><th class="num">Rank</th><th class="num">Playoff line</th></tr></thead>
+      <tbody>${T.years.map((y, i) => `<tr><td><b>${esc(y)}</b></td><td class="num">${arrow(T.strength[0][i], T.strength[1][i], p1)}</td>
+        <td class="num">#${T.rank[0][i]} → <b>#${T.rank[1][i]}</b></td><td class="num">${p1(T.playoff_line[i])}</td></tr>`).join("")}</tbody></table>
       <p class="muted small">Other teams' rosters change too where they're in the plan. Top ${T.playoff_teams} make the playoffs.</p></div>
     <div class="card"><h2>This season</h2>${N ? `<table data-nosort><tbody>
       <tr><td>Playoff odds</td><td class="num">${arrow(N.playoff_pct[0], N.playoff_pct[1], v => Math.round(v) + "%")}</td></tr>
@@ -3605,8 +3660,23 @@ async function viewPlan() {
       <tr><td>Cuts needed</td><td class="num">${arrow(R.roster.before.over, R.roster.after.over, String, (x, y) => x < y)}</td></tr></tbody></table>
       ${R.roster.after.cuts.length ? `<p class="small">First in line to cut: ${R.roster.after.cuts.map(esc).join(", ")}. <a href="#/roster">Roster room →</a></p>` : ""}</div>
   </div>
+  ${planRosterCard(R)}
   <div class="card" id="plan-next"><h2>${hint("Next trades", HELP.planNext)}</h2><p class="muted small">Finding trades that build on this plan…</p></div>
   ${proposeCard(state.planGoal || "1")}`;
+}
+
+// Franchise score before and after, as a tile.
+const franchiseTile = F => F ? `<div class="tile"><div class="k">${hint("Franchise score", HELP.franchiseChange)}</div>
+  <div class="v">${F.score[0]} → ${F.score[1]}</div><div class="d muted">#${F.rank[0]} → #${F.rank[1]} of ${F.teams}</div></div>` : "";
+
+// Your roster after the saved plan, one year at a time (default: the proposal goal's year).
+const PLAN_YEAR = { now: 0, 1: 1, 2: 2, 3: 3 };
+function planRosterCard(R) {
+  if (!R.rosters || !R.rosters.length) return "";
+  const yi = Math.min(state.planRosterYear ?? PLAN_YEAR[state.planGoal || "1"] ?? 1, R.rosters.length - 1);
+  return `<div class="card" id="plan-roster"><div class="row spread"><h2>Your roster after the plan</h2>
+      <div class="row" role="group" aria-label="Year">${R.rosters.map((V, i) => `<button class="chip ${i === yi ? "on" : ""}" data-ry="${i}" aria-pressed="${i === yi}">${V.year === "Now" ? "This season" : esc(V.year)}</button>`).join("")}</div></div>
+    <div id="plan-roster-body">${rosterViewHTML(R.rosters[yi])}</div></div>`;
 }
 
 HELP.planNext = "Trade suggestions (the same model as Find trades) run on the league as your plan leaves it: everyone's rosters after the trades, with lineups, needs and surpluses redone. Values, tendencies and windows are today's. Players and picks the plan already moves are left out.";
@@ -3667,8 +3737,14 @@ function overlapHTML(c, list) {
   </div>`;
 }
 
-function wirePlan(plan) {
+function wirePlan(plan, R) {
   const save = p => { savePlan(p); route(); };
+  $$("[data-ry]").forEach(b => b.onclick = () => {
+    state.planRosterYear = +b.dataset.ry;
+    $$("[data-ry]").forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", x === b); });
+    const host = $("#plan-roster-body");
+    if (host && R) host.innerHTML = rosterViewHTML(R.rosters[+b.dataset.ry]);
+  });
   $$("[data-keep]").forEach(b => b.onclick = () => save(plan.filter((_, i) => i !== +b.dataset.drop)));
   $$("[data-remove]").forEach(b => b.onclick = () => save(plan.filter((_, i) => i !== +b.dataset.remove)));
   $$("[data-up]").forEach(b => b.onclick = () => { const i = +b.dataset.up, p = [...plan]; [p[i - 1], p[i]] = [p[i], p[i - 1]]; save(p); });
@@ -3685,7 +3761,7 @@ function wirePlan(plan) {
 }
 
 // ---- a proposed plan for a goal year
-HELP.planPropose = "A few trades picked to make you good in the year you choose. The target is your projected starting lineup that year (the rebuild timeline's model: players age along the age curves, picks become rookies at their draft), plus a little weight on your whole roster's value then, so the plan doesn't empty the cupboard. Win now uses this season's production instead. Trades are added one at a time, each the best expected gain (your gain toward the goal x the chance they accept) with the league re-projected after the ones before it. Partners judge each deal by their own team and the calculators they seem to use, as in Find trades. No trade overpays by more than 30% at market.";
+HELP.planPropose = "A few trades picked to make you good in the year you choose. The target is your projected starting lineup's points per week that year (the rebuild timeline's model: players age along the age curves, picks become rookies at whichever position helps most), plus some weight on what your whole roster is worth today, so the plan doesn't empty the cupboard for a point a week. Win now uses this season's production instead. A plan never leaves you fewer starting-caliber QBs that year than you need (two in superflex); a pick counts only if you'd draft a QB with it who projects as a starter by then. It gives up 5 points of franchise score at most, and no trade overpays by more than 30% at market. Trades are added one at a time, each the best expected gain (your gain toward the goal x the chance they accept) with the league re-projected after the ones before it. Partners judge each deal by their own team and the calculators they seem to use, as in Find trades.";
 const PLAN_GOALS = [["now", "Win now"], ["1", 1], ["2", 2], ["3", 3]];
 function proposeCard(goal) {
   const yr = n => (state.ov?.league?.season || new Date().getFullYear()) + n;
@@ -3700,8 +3776,8 @@ async function loadPropose(plan) {
   const goal = state.planGoal || "1";
   let R;
   try { R = await cachedApi(`propose:${goal}`, `/api/plan/propose?goal=${goal}`); }
-  catch (e) { host.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; return; }
-  if (!$("#plan-propose-body") || (state.planGoal || "1") !== goal) return;
+  catch (e) { if (host.isConnected) host.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; return; }
+  if (!host.isConnected || (state.planGoal || "1") !== goal) return;  // the page or the goal changed while this loaded
   const list = xs => xs.map(a => `${a.kind === "player" ? posBadge(a.pos) + " " : ""}${pName(a)} <span class="muted small">${fmt(a.value)}</span>`).join("<br>");
   if (!R.trades.length) { host.innerHTML = `<p class="muted">No trades found that move you toward ${esc(R.label.toLowerCase())} and that partners would plausibly accept.</p>`; return; }
   const T = R.timeline, N = R.now, h = R.year_index;
@@ -3712,31 +3788,33 @@ async function loadPropose(plan) {
     const worse = T.years.map((y, i) => [y, T.rank[0][i], T.rank[1][i]]).filter(([, a, b], i) => i !== h && b - a >= 3);
     if (worse.length) warn.push(`The cost: ${worse.map(([y, a, b]) => `${esc(y)} rank #${a} → #${b}`).join(", ")}.`);
   }
-  warn.push(...R.problems.map(esc));
+  warn.push(...(R.notes || []).map(esc), ...R.problems.map(esc));
   host.innerHTML = `
     <div class="tiles" style="margin:12px 0">
       <div class="tile mine"><div class="k">${esc(R.year === "Now" ? "Rank this season" : `${R.year} rank`)}</div><div class="v">#${R.start.rank} → #${R.end.rank}</div>
-        <div class="d muted">lineup ${compact(R.start.strength)} → ${compact(R.end.strength)}, on ${esc(R.basis)}</div></div>
+        <div class="d muted">${ppw(R.start.strength)} → ${ppw(R.end.strength)} ${hint("points a week", HELP.ppw)}</div></div>
+      ${franchiseTile(R.franchise)}
       ${R.total ? `<div class="tile"><div class="k">Market value</div><div class="v">${R.total.get - R.total.give >= 0 ? "+" : ""}${fmt(R.total.get - R.total.give)}</div><div class="d muted">${fmt(R.total.get)} in · ${fmt(R.total.give)} out</div></div>` : ""}
       ${N && (h === 0 || N.playoff_pct[0] >= 1) ? `<div class="tile"><div class="k">Playoff odds this season</div><div class="v">${Math.round(N.playoff_pct[0])}% → ${Math.round(N.playoff_pct[1])}%</div><div class="d muted">title ${Math.round(N.title_pct[0])}% → ${Math.round(N.title_pct[1])}%</div></div>` : ""}
     </div>
     ${T ? `<div class="scroll"><table data-nosort><thead><tr><th>Projected rank</th>${T.years.map((y, i) => `<th class="num">${i === h ? `<b>${esc(y)}</b>` : esc(y)}</th>`).join("")}</tr></thead>
       <tbody><tr><td>Now</td>${T.rank[0].map(r => `<td class="num">#${r}</td>`).join("")}</tr>
       <tr><td>With this plan</td>${T.rank[1].map((r, i) => `<td class="num ${r < T.rank[0][i] ? "delta-pos" : r > T.rank[0][i] ? "delta-neg" : ""}">${i === h ? `<b>#${r}</b>` : `#${r}`}</td>`).join("")}</tr></tbody></table></div>
-      <p class="muted small">Ranks by projected lineup on dynasty values (the rebuild timeline), top ${T.playoff_teams} make the playoffs.</p>` : ""}
+      <p class="muted small">Ranks by projected lineup points a week (the rebuild timeline), top ${T.playoff_teams} make the playoffs.</p>` : ""}
     ${warn.length ? `<div class="warnbox"><ul class="notes">${warn.map(w => `<li>${w}</li>`).join("")}</ul></div>` : ""}
     ${R.trades.map((t, i) => `<div class="sugg"><div class="row spread"><h3 style="margin:0">Trade ${i + 1} with <a href="#/team/${t.b_rid}">${esc(t.manager)}</a> ${windowBadge(t.window)}</h3>
-        <span class="small">~${t.acceptance}% they accept · market <span class="${signCls(t.market_pct)}">${pct(t.market_pct, 0)}</span> · ${esc(target)} rank #${t.rank[0]} → <b>#${t.rank[1]}</b></span></div>
+        <span class="small">~${t.acceptance}% they accept · market <span class="${signCls(t.market_pct)}">${pct(t.market_pct, 0)}</span> · ${esc(target)} rank #${t.rank[0]} → <b>#${t.rank[1]}</b>${t.franchise ? ` · franchise ${t.franchise[0]} → ${t.franchise[1]}` : ""}</span></div>
       <div class="grid g2" style="margin-top:6px"><div><div class="muted small">You give</div>${list(t.give)}</div><div><div class="muted small">You get</div>${list(t.get)}</div></div>
       ${t.why.length ? `<ul class="notes">${t.why.slice(0, 5).map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}</div>`).join("")}
+    ${R.roster ? `<div class="sugg"><h3 style="margin:0">Your ${R.year === "Now" ? "lineup this season" : `${esc(R.year)} roster`} after these trades</h3>${rosterViewHTML(R.roster)}</div>` : ""}
     <div class="row" style="margin-top:10px"><button class="primary" id="propose-use">Use this plan</button><button id="propose-add">Add to my plan</button>
       <span class="muted small">${plan.length ? `Use replaces your ${plan.length}-trade plan; Add puts these after it.` : "Then tweak it: reorder, edit or remove trades below."} Odds and values are projections; check each trade in Evaluate before you send it.</span></div>`;
   const asPlan = R.refs.map(t => ({ b: t.b_rid, aGives: t.a_gives, bGives: t.b_gives }));
-  $("#propose-use").onclick = () => {
+  host.querySelector("#propose-use").onclick = () => {
     if (plan.length && !confirm(`Replace your ${plan.length}-trade plan with these ${asPlan.length} trades?`)) return;
     savePlan(asPlan); toast(`Plan set: ${asPlan.length} trades for ${R.label.toLowerCase()}`); route();
   };
-  $("#propose-add").onclick = () => { savePlan([...plan, ...asPlan]); toast(`Added ${asPlan.length} trades to your plan`); route(); };
+  host.querySelector("#propose-add").onclick = () => { savePlan([...plan, ...asPlan]); toast(`Added ${asPlan.length} trades to your plan`); route(); };
 }
 function wirePropose(plan) {
   $$("[data-goal]").forEach(b => b.onclick = () => {

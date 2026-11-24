@@ -38,6 +38,7 @@ ROUTES = {
 }
 # Cards that load after the page renders: route -> text that appears once they've loaded.
 LATE = {"#/": ('class="todo-check',), "#/deadline": ("By position and age", "Vs. similar players"), "#/trade": ("How they trade",), "#/settings": (" OK</span>",), "#/future": ("Rank after",),
+        "#/plan": ("after these trades", "Draft targets"),
         "#/prices": ("Avg. result on KTC",), "#/buylow": ("Vs. similar players",)}
 API = ["overview", "players", "picks", "suggestions", "drafts", "rankings", "waivers", "pickups", "breakouts",
        "backtest", "season", "draft-prep", "trade-review", "records", "trades", "feed", "status", "team/1",
@@ -175,10 +176,30 @@ def test_plan_post(server):
         out = json.loads(r.read())
     assert [t["skipped"] for t in out["trades"]] == [False, True] and out["problems"]
     assert [c["trades"] for c in out["conflicts"]] == [[0, 1]] and out["conflicts"][0]["pick"] == 0
+    # Franchise score before and after, and the roster each year: lineup by slot, picks, QBs.
+    assert len(out["franchise"]["score"]) == 2 and out["franchise"]["teams"] >= 2
+    assert [v["year"] for v in out["rosters"]] == out["timeline"]["years"]
+    for v in out["rosters"]:
+        assert v["slots"] and all({"slot", "before", "after"} <= set(s) for s in v["slots"])
+        assert {"need", "line", "before", "after"} <= set(v["qb"]) and len(v["points"]) == 2
     req = urllib.request.Request(f"{server}/api/plan/next", data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as r:
         nxt = json.loads(r.read())
     assert nxt["applied"] == 1 and all(t["roster_id"] != me for t in nxt["suggestions"])
+
+
+@pytest.mark.parametrize("goal", ["1", "3"])
+def test_plan_propose_is_realistic(server, goal):
+    """A proposed plan keeps the starting QBs you need, gives up at most 5 franchise points,
+    and shows the roster it leaves with a draft target for picks that start."""
+    with urllib.request.urlopen(f"{server}/api/plan/propose?goal={goal}", timeout=600) as r:
+        out = json.loads(r.read())
+    need = out["roster"]["qb"]["need"]
+    assert out["end"]["qbs"] >= min(need, out["start"]["qbs"])
+    assert out["franchise"]["score"][1] >= out["franchise"]["score"][0] - 5 - 1  # 1 for rounding
+    assert all(len(t["franchise"]) == 2 for t in out["trades"])
+    assert out["roster"]["year"] == out["year"] and isinstance(out["notes"], list)
+    assert all(p["target"] in (None, "QB", "RB", "WR", "TE") for p in out["roster"]["picks"])
 
 
 @pytest.mark.parametrize("path", ["static/manifest.json", "static/icon-192.png", "static/apple-touch-icon.png", "static/logo.svg",

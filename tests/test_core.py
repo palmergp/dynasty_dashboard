@@ -256,24 +256,128 @@ def test_league_price_kinds():
     assert _kinds({"kind": "player", "pos": "WR", "age": 29.0}) == ["WR", "vet"]
 
 
-def test_timeline_lineup_fits_rookies_in_flex():
+def _points_league(**kw):
+    """A small fake league with a points model already fit: value -> points per week is
+    value / 400 at every position (age 26, no rookie discount unless set), QB line 9."""
     from types import SimpleNamespace
-    from app.future import _lineup
-    lg = SimpleNamespace(slots=["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX"])
-    # A rookie (unknown position) can't play QB or TE, but can fill RB/WR/flex spots.
-    total = _lineup(lg, [("QB", 5000), ("ROOKIE", 4000), ("TE", 1000), ("ROOKIE", 3000), ("WR", 2000), ("QB", 500)])
-    assert total == 5000 + 4000 + 1000 + 3000 + 2000 + 500
+    from app import production
+    flat = [max(0.0, __import__("math").exp(g) - 100) / 400 for g in production.GRID]
+    M = {"season": 2026, "weeks": 10, "curve": {p: flat for p in production.POS}, "rcurve": {p: flat for p in production.POS},
+         "beta": {p: 0.0 for p in production.POS}, "rookie": {p: kw.pop("rookie", 1.0) for p in production.POS}, "n": {},
+         "qb_line": 9.0, "qb_line_now": 9.0}
+    kw.setdefault("_prospect_memo", {"by": {}})  # no KTC download in tests
+    return SimpleNamespace(season=2026, slots=["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX"], superflex=True,
+                           aging={"curve": {}, "drift": {}}, rookies=None, _points_model=M, **kw)
 
 
-def test_timeline_picks_play_only_after_their_draft():
+def _pl(pid, pos, value, age=26.0, ye=4, redraft=None):
+    return {"kind": "player", "id": pid, "name": f"P{pid}", "pos": pos, "value": value, "age": age, "years_exp": ye,
+            "redraft": value if redraft is None else redraft, "age_outlook": None}
+
+
+def test_points_lineup_fills_each_slot_once_and_a_pick_plays_one_position():
+    from app import future
+    lg = _points_league()
+    qb, rb, wr, te = _pl("1", "QB", 8000), _pl("2", "RB", 4000), _pl("3", "WR", 3600), _pl("4", "TE", 2000)
+    wr2, wr3 = _pl("5", "WR", 2400), _pl("6", "WR", 1200)
+    pick = {"kind": "pick", "id": "2027-1-1", "name": "2027 1st", "pos": "PICK", "season": 2027, "round": 1, "value": 4000}
+    # Now: the pick isn't drafted yet. No 2nd QB, so the flex takes WR2 and the superflex WR3.
+    total, sel = future.fill(lg, future.candidates(lg, [qb, rb, wr, te, wr2, wr3, pick], 0), detail=True)
+    assert abs(total - sum(future.points_path(lg, a)[0] for a in (qb, rb, wr, te, wr2, wr3))) < 1e-9
+    assert abs(total - (8000 + 4000 + 3600 + 2000 + 2400 + 1200) / 400) < 0.1
+    slot = {s: c[3]["id"] for s, c in sel}
+    assert slot["FLEX"] == "5" and slot["SUPER_FLEX"] == "6"
+    # 2027: the pick is a rookie who can play any one position; it takes the superflex as a QB, once.
+    _, sel = future.fill(lg, future.candidates(lg, [qb, rb, wr, te, wr2, wr3, pick], 1), detail=True)
+    assert {s: c[1] for s, c in sel if c[3] is pick} == {"SUPER_FLEX": "QB"}
+    used = [(s, c[1]) for s, c in sel if c[3] is pick]
+    assert len(used) == 1
+    assert future.points_path(lg, pick)[0] is None and set(future.points_path(lg, pick)[1]) == {"QB", "RB", "WR", "TE"}
+
+
+def test_starting_qbs_count_only_real_starters():
+    from app import future
+    lg = _points_league()
+    starter, backup = _pl("1", "QB", 6000), _pl("2", "QB", 500)  # 15 and 1.25 points a week vs. a line of 9
+    _, sel = future.fill(lg, future.candidates(lg, [starter, backup], 1), detail=True)
+    assert future.starting_qbs(lg, sel, 1) == 1  # the backup plays (nobody better) but isn't a starter
+
+
+def test_late_career_values_cant_rise_and_fade():
+    from app import future
+    # The age curve says an old QB gains value (survivorship): capped, and he may be done.
+    path = [{"years": y, "value": 2000 * 1.2 ** y, "typical": 2000 * 1.2 ** y * 0.9 ** y} for y in (1, 2, 3)]
+    old = {"kind": "player", "pos": "QB", "age": 38.8, "value": 2000, "age_outlook": {"path": path}}
+    p = future._player_path(old)
+    assert p[0] == 2000 and p[1] < 2000 and p[3] < p[2] < p[1]
+    young = {**old, "age": 25.0}  # mid-career: the age curve as is
+    assert abs(future._player_path(young)[1] - 2000 * 1.2 * 0.9) < 1e-6
+    assert future._stay("RB", 25) == 1.0 and future._stay("RB", 31) < 1.0 and future._stay("QB", 60) == 0.4
+
+
+def test_points_model_fit_recovers_age_and_rookie_effects(monkeypatch):
+    import math
+    import random
     from types import SimpleNamespace
-    from app.future import lineup_entries
-    lg = SimpleNamespace(season=2026)
-    pick = {"kind": "pick", "season": 2028, "value": 3000}
-    player = {"kind": "player", "pos": "WR", "value": 2000}
-    path = lambda a: [a["value"]] * 4
-    assert lineup_entries(lg, [player, pick], 1, path) == [("WR", 2000)]  # 2027: not drafted yet
-    assert lineup_entries(lg, [player, pick], 2, path) == [("WR", 2000), ("ROOKIE", 3000)]
+    from app import production
+    rng = random.Random(3)
+    db, value, redraft, ppw = {}, {}, {}, {}
+    for pos in production.POS:
+        for i in range(120):
+            pid = f"{pos}{i}"
+            v = rng.uniform(50, 9000)
+            age = rng.uniform(21, 33)
+            rookie = i % 6 == 0
+            db[pid] = {"position": pos, "age": age, "years_exp": 0 if rookie else 3}
+            value[pid], redraft[pid] = v, v
+            true = 18 * (1 - math.exp(-v / 2500)) * math.exp(0.07 * (age - 26)) * (0.5 if rookie else 1.0)
+            ppw[pid] = max(0.0, true * rng.uniform(0.8, 1.2))
+    lg = SimpleNamespace(season=2026, players_db=db, values=SimpleNamespace(player_value=value, redraft=redraft))
+    monkeypatch.setattr(production, "_results", lambda lg: (2026, ppw, 10))
+    M = production.fit(lg)
+    for pos in production.POS:
+        c = M["curve"][pos]
+        assert all(b >= a - 1e-9 for a, b in zip(c, c[1:]))  # never lower for a higher value
+        assert abs(M["beta"][pos] - 0.07) <= 0.025
+        assert 0.35 <= M["rookie"][pos] <= 0.7
+    # A backup QB projects near 0; a starter well above the starting line.
+    assert production.points(M, "QB", 300, 26, 3) < 3 < M["qb_line"] < production.points(M, "QB", 9000, 33, 8)
+    # Older (to 34) scores more for the same value; a rookie less.
+    assert production.points(M, "WR", 3000, 31, 8) > production.points(M, "WR", 3000, 26, 4) > production.points(M, "WR", 3000, 26, 0)
+
+
+def test_franchise_score_and_rank_move_with_a_trade():
+    from app.plan import franchise
+    t = lambda *vals: {"players": [{"value": v} for v in vals], "picks": []}
+    teams = {1: t(5000, 3000), 2: t(4000), 3: t(2000)}  # average 4,667
+    assert {k: v for k, v in franchise(teams, 1).items() if k != "avg"} == {"score": 171, "rank": 1, "value": 8000}
+    after = {1: t(5000), 2: t(4000, 3000), 3: t(2000)}  # 1 sends 3,000 to 2: the average stays put
+    assert franchise(after, 1)["score"] == 107 and franchise(after, 1)["rank"] == 2 and franchise(after, 2)["rank"] == 1
+
+
+def test_roster_view_shows_the_lineup_change_and_a_draft_target():
+    from app import future
+    lg = _points_league(_prospect_memo={"by": {2027: [("A", "QB"), ("X", "WR"), ("B", "QB"), ("C", "QB"), ("D", "QB")]}}, teams={1: {}, 2: {}})
+    qb1, qb2 = _pl("1", "QB", 8000), _pl("2", "QB", 5000)
+    rb, wr, te, wr2 = _pl("3", "RB", 4000), _pl("4", "WR", 3600), _pl("5", "TE", 2000), _pl("6", "WR", 1200)
+    pick = {"kind": "pick", "id": "2027-1-9", "name": "2027 1st", "pos": "PICK", "season": 2027, "round": 1, "value": 3800}
+    star = _pl("7", "WR", 7000)
+    before = [qb1, qb2, rb, wr, te, wr2, pick]
+    after = [qb1, rb, wr, te, wr2, pick, star]  # QB2 traded for a star WR
+    V = future.roster_view(lg, before, after, 1)
+    assert V["year"] == "2027" and V["points"][1] > 0
+    assert [g["name"] for g in V["gone"]] == ["P2"]
+    sf = next(s for s in V["slots"] if s["slot"] == "SUPER_FLEX")
+    assert sf["before"]["name"] == "P2" and sf["after"]["kind"] == "pick" and sf["after"]["pos"] == "QB"  # draft a QB
+    assert any(s["after"] and s["after"]["name"] == "P7" and s["after"]["new"] for s in V["slots"])
+    p = V["picks"][0]
+    assert p["target"] == "QB" and [x["name"] for x in p["prospects"]] == ["A", "B", "C"] and p["instead"]
+    # A late pick skips the prospects likely gone by then (two spots of slack).
+    late = {**pick, "tier": "late"}  # 2 teams: the late 1st is pick 2, so from rank 1
+    assert [x["rank"] for x in future._near_pick(lg, late, "QB")] == [1, 3, 4]
+    second = {**pick, "round": 2, "slot_range": ["2.02", "2.02"]}  # pick 4 overall: from rank 2
+    assert [x["name"] for x in future._near_pick(lg, second, "QB")] == ["B", "C", "D"]
+    assert V["qb"] == {"need": 2, "line": 9.0, "before": 2, "after": 2, "from_picks": 1}
 
 
 def test_calculator_lean_needs_enough_consistent_trades():
@@ -730,14 +834,17 @@ def test_wrapped_butterfly_replays_the_season(monkeypatch):
 
 
 def test_goal_plan_values_and_pools():
-    from types import SimpleNamespace
     from app import goalplan
-    lg = SimpleNamespace(season=2026, slots=["QB", "RB", "WR", "FLEX"])
-    pick = {"kind": "pick", "id": "2027-1-1", "season": 2027, "value": 5000}
-    vet = {"kind": "player", "id": "1", "pos": "RB", "value": 2000, "redraft": 6000}
+    lg = _points_league()
+    pick = {"kind": "pick", "id": "2027-1-1", "name": "2027 1st", "pos": "PICK", "season": 2027, "round": 1, "value": 5000}
+    vet = _pl("1", "RB", 2000, redraft=6000)
     now = goalplan._Goal(lg, 0)
-    assert now.val(pick) == 0 and not now.plays(pick)  # picks don't score this season
-    assert now.val(vet) == 6000 and now.worth(vet) == 2000  # win now: production in the lineup, dynasty value as roster value
+    assert now.pts(pick) == 0 and now.cands(pick) == []  # picks don't score this season
+    assert abs(now.pts(vet) - 15) < 0.1 and now.worth(vet) == 2000  # win now: this season's production, today's value as roster value
+    later = goalplan._Goal(lg, 1)
+    assert later.pts(pick) > 0 and later.then(vet) < 2000  # a 2027 pick plays in 2027; values fade without an age curve
+    later.set_scale([vet])
+    assert later.lam > 0
     assert goalplan._mix([1, 2, 3, 4], [4, 3, 2, 1], 3) == [1, 4, 2]
 
 

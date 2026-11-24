@@ -55,7 +55,7 @@ const NAV = [
     { id: "standings", label: "Standings", modes: [
       ["#/rankings", "Now", "Franchise rankings: every team's players and picks against the league"],
       ["#/season", "This season", "Playoff, bye and title odds from simulating the rest of the season"],
-      ["#/future", "Years ahead", "Every team's projected lineup strength one, two and three years out"]] },
+      ["#/future", "Years ahead", "Every team's projected lineup, in points a week, one, two and three years out"]] },
     { id: "managers", label: "Managers", modes: [["#/team", "Managers", "Every manager: needs, how they trade, how they draft and their pickups"]] },
     { id: "recaps", label: "Recaps", modes: [
       ["#/recap", "Weekly recap", "Scores, awards, standings and next week's preview"],

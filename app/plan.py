@@ -106,16 +106,24 @@ def _run(lg, trades: list[dict]) -> dict:
             owner = next((rid for (kind, aid), rid in own.items() if kind == "pick" and aid == f"{base['draft_season']}-1-{rid_me}"), rid_me)
             now["own_first_owner"] = lg.teams[owner]["manager"] if owner != rid_me else None
 
-    # Rebuild timeline.
+    # Rebuild timeline: projected points per week of each team's best lineup, every year.
     tl = future.analyze(lg)
     strength = {t["roster_id"]: list(t["strength"]) for t in tl["teams"]}
     before_me = list(strength[rid_me])
     for rid, v in after.items():
-        strength[rid] = [round(future._lineup(lg, future.lineup_entries(lg, v["players"] + v["picks"], y))) for y in range(len(tl["years"]))]
+        strength[rid] = [round(future.lineup_points(lg, v["players"] + v["picks"], y), 1) for y in range(len(tl["years"]))]
     ranks = lambda s: [1 + sum(1 for r, xs in s.items() if r != rid_me and xs[y] > s[rid_me][y]) for y in range(len(tl["years"]))]
     me_row = next(t for t in tl["teams"] if t["is_me"])
     timeline = {"years": tl["years"], "strength": [before_me, strength[rid_me]], "rank": [me_row["rank"], ranks(strength)],
                 "playoff_line": tl["playoff_line"], "playoff_teams": tl["playoff_teams"]}
+    # Your roster each year, before and after: lineup, bench, picks with draft targets.
+    mine_before, mine_after = me["players"] + me["picks"], after[rid_me]["players"] + after[rid_me]["picks"]
+    rosters = [future.roster_view(lg, mine_before, mine_after, y) for y in range(len(tl["years"]))]
+    for r in rosters[1:]:
+        q = r["qb"]
+        if q["after"] < min(q["need"], q["before"]):
+            problems.append(f"In {r['year']} you'd have {q['after']} starting-caliber QB{'s' if q['after'] != 1 else ''}, down from {q['before']}.")
+    fr = [franchise(lg.teams, rid_me), franchise({**lg.teams, **after}, rid_me)]
 
     # Roster next offseason and composition.
     st = roster.analyze(lg)["settings"]
@@ -132,7 +140,19 @@ def _run(lg, trades: list[dict]) -> dict:
              "gain": sum(r["gain"] for r in done)}
     return {"trades": rows, "problems": problems, "total": total, "now": now, "timeline": timeline,
             "roster": {"before": _room(room[0]), "after": _room(room[1]), "limit": st["limit"]},
-            "composition": {"before": comp[0], "after": comp[1]}}
+            "composition": {"before": comp[0], "after": comp[1]}, "rosters": rosters,
+            "franchise": {"score": [f["score"] for f in fr], "rank": [f["rank"] for f in fr], "value": [f["value"] for f in fr],
+                          "teams": len(lg.teams)}}
+
+
+def franchise(teams: dict, rid) -> dict:
+    """Franchise score (everything a team owns at today's values vs. the league average, 100 =
+    average) and its rank, as these rosters stand. Trades move value between teams, so the
+    average doesn't change."""
+    fv = {r: sum(a["value"] for a in t["players"] + t["picks"]) for r, t in teams.items()}
+    avg = (sum(fv.values()) / len(fv)) or 1
+    return {"score": round(fv[rid] / avg * 100), "rank": 1 + sum(1 for r, v in fv.items() if r != rid and v > fv[rid]),
+            "value": round(fv[rid]), "avg": avg}
 
 
 class Planned:
