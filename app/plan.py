@@ -9,8 +9,11 @@ compares your team before and after all of them:
 - Value: market value in and out, and your team-context gain, trade by trade and in total.
 - This season: playoff and title odds and your own 1st's projected slot (same simulated
   games with and without the plan).
-- Rebuild timeline: your projected lineup strength and rank each year (partners' rosters
-  change too).
+- Rebuild timeline: your projected lineup strength, rank and playoff odds each year
+  (partners' rosters change too).
+- Saved plans (track): the trades you've saved, checked against the league as it is now:
+  done when the players and picks have moved as planned, stale when something in a trade
+  has gone elsewhere.
 - Roster: active players vs. the limit next offseason (roster room), position values, age
   and pick capital.
 - Next trades: the usual trade suggestions, run on the league as the plan leaves it.
@@ -20,6 +23,8 @@ compares your team before and after all of them:
   the rest of the comparison (timeline, this season, roster) as reasons.
 """
 from __future__ import annotations
+
+import datetime as dt
 
 from . import future, roster, season, suggest, trade
 from .league import POSITIONS, League
@@ -114,8 +119,15 @@ def _run(lg, trades: list[dict]) -> dict:
         strength[rid] = [round(future.lineup_points(lg, v["players"] + v["picks"], y), 1) for y in range(len(tl["years"]))]
     ranks = lambda s: [1 + sum(1 for r, xs in s.items() if r != rid_me and xs[y] > s[rid_me][y]) for y in range(len(tl["years"]))]
     me_row = next(t for t in tl["teams"] if t["is_me"])
+    # Playoff odds each year: this season's from the season simulation, later ones simulated.
+    rosters0 = {rid: t["players"] + t["picks"] for rid, t in lg.teams.items()}
+    rosters1 = {**rosters0, **{rid: v["players"] + v["picks"] for rid, v in after.items()}}
+    odds = [[now["playoff_pct"][0] if now else None], [now["playoff_pct"][1] if now else None]]
+    for y in range(1, len(tl["years"])):
+        odds[0].append(future.playoff_odds(lg, rosters0, y)[rid_me])
+        odds[1].append(future.playoff_odds(lg, rosters1, y)[rid_me])
     timeline = {"years": tl["years"], "strength": [before_me, strength[rid_me]], "rank": [me_row["rank"], ranks(strength)],
-                "playoff_line": tl["playoff_line"], "playoff_teams": tl["playoff_teams"]}
+                "odds": odds, "playoff_line": tl["playoff_line"], "playoff_teams": tl["playoff_teams"]}
     # Your roster each year, before and after: lineup, bench, picks with draft targets.
     mine_before, mine_after = me["players"] + me["picks"], after[rid_me]["players"] + after[rid_me]["picks"]
     rosters = [future.roster_view(lg, mine_before, mine_after, y) for y in range(len(tl["years"]))]
@@ -143,6 +155,48 @@ def _run(lg, trades: list[dict]) -> dict:
             "composition": {"before": comp[0], "after": comp[1]}, "rosters": rosters,
             "franchise": {"score": [f["score"] for f in fr], "rank": [f["rank"] for f in fr], "value": [f["value"] for f in fr],
                           "teams": len(lg.teams)}}
+
+
+def track(lg, trades: list[dict]) -> tuple[list[dict], bool]:
+    """A saved plan's trades checked against the league as it is now. A trade still to do whose
+    players and picks have all moved the way it says is done (it happened, or something just
+    like it did). One whose assets aren't where it needs them at that point in the plan (the
+    trades still to do before it applied first) is stale, with why. Returns the trades (done
+    ones marked, stale ones with "stale": [reasons]) and whether any became done."""
+    rid_me = lg.me["roster_id"]
+    own, assets = _ownership(lg)
+    sim = dict(own)
+    today = dt.date.today().isoformat()
+    out, changed = [], False
+    for t in trades:
+        t = {k: v for k, v in t.items() if k != "stale"}
+        if t.get("status") in ("done", "declined"):
+            out.append(t)
+            continue
+        b = t["b_rid"]
+        gives, gets = _sides(t)
+        if gives and gets and all(own.get(k) == b for k in gives) and all(own.get(k) == rid_me for k in gets):
+            t.update(status="done", at=today)
+            changed = True
+            out.append(t)
+            continue
+        names = t.get("names") or {}
+        name = lambda k: assets[k]["name"] if k in assets else names.get(f"{k[0]}:{k[1]}", k[1])
+        where = lambda k: ("no longer on a roster" + (" (used in a draft?)" if k[0] == "pick" else "")) if k not in sim \
+            else "yours already" if sim[k] == rid_me else f"on {lg.teams[sim[k]]['manager']}'s roster"
+        if b not in lg.teams:
+            t["stale"] = ["That team isn't in the league any more."]
+        else:
+            bad = _blocked(sim, rid_me, b, gives, gets)
+            if bad:
+                t["stale"] = [f"{name(k)} is {where(k)}." for k in bad]
+            else:
+                for k in gives:
+                    sim[k] = b
+                for k in gets:
+                    sim[k] = rid_me
+        out.append(t)
+    return out, changed
 
 
 def franchise(teams: dict, rid) -> dict:

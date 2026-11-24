@@ -49,7 +49,7 @@ def analyze(lg, year: int | None = None, limit: int = 8) -> dict:
         return future.lineup_points(lg, assets, y)
 
     mine = me["players"] + me["picks"]
-    base, sel = future.fill(lg, future.candidates(lg, mine, y), detail=True)
+    base, sel = future.fill(lg, future.candidates(lg, mine, y), detail=True, y=y)
     # Lineup points per unit of value (my starters that year): puts points next to trade values.
     v = sum(path(c[3])[y] for _, c in sel)
     rate = base / v if v > 0 else 1 / 300
@@ -78,7 +78,7 @@ def analyze(lg, year: int | None = None, limit: int = 8) -> dict:
                         if s["acc"] < GOAL_ACC or s["gain_pct"] < MAX_OVERPAY:
                             continue
                         gids = {a["id"] for a in give}
-                        after, sel2 = future.fill(lg, future.candidates(lg, [a for a in mine if a["id"] not in gids] + list(get), y), detail=True)
+                        after, sel2 = future.fill(lg, future.candidates(lg, [a for a in mine if a["id"] not in gids] + list(get), y), detail=True, y=y)
                         if future.starting_qbs(lg, sel2, y) < qb_floor:
                             continue
                         gain = after - base

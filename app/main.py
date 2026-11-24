@@ -2,6 +2,8 @@
 `.venv\\Scripts\\python -m uvicorn app.main:app --reload`."""
 from __future__ import annotations
 
+import datetime as dt
+import json
 import socket
 import threading
 import time
@@ -15,7 +17,7 @@ from pydantic import BaseModel
 
 from . import (agenda, buylow, calcfit, checks, config, counter, deadline, draftday, draftprep, drafts, feed, future, health, lineup, live, market,
                goalplan, journey, offers, offseason, opportunity, pickhistory, pickups, pitch, plan, playerstats, rankings, recap, records, retro, rookieclass, roster, season, seasonal,
-               secondhalf, sleeper, store, suggest, target, track, trade, tradetree, waivers, wrapped)
+               secondhalf, sleeper, store, suggest, target, timing, track, trade, tradetree, waivers, wrapped)
 from .config import ROOT
 from .league import League
 from .values import SOURCE_LABELS
@@ -281,15 +283,21 @@ class PlanTrade(BaseModel):
 
 class PlanIn(BaseModel):
     trades: list[PlanTrade]
+    goal: str | None = None  # the proposal goal the plan came from, for when to make each trade
 
 
 @app.post("/api/plan")
 def trade_plan(body: PlanIn):
-    """Several of your trades together: conflicts, and the combined effect on your team."""
+    """Several of your trades together: conflicts, the combined effect on your team, and when to
+    make each one."""
     lg = league()
     if not lg.me:
         raise HTTPException(400, "Your username wasn't found in the league; check Settings.")
-    return _clean(plan.run(lg, [t.model_dump() for t in body.trades]))
+    trades = [t.model_dump() for t in body.trades]
+    R = plan.run(lg, trades)
+    T = timing.for_refs(lg, trades, goalplan.goal_spec(body.goal))
+    R["timing"] = T and {"trades": T["trades"], "schedule": T["schedule"], "locked": T["locked"]}
+    return _clean(R)
 
 
 @app.post("/api/plan/next")
@@ -374,15 +382,126 @@ def offer_delete(oid: str):
     return {"ok": True}
 
 
-@app.get("/api/plan/propose")
-def plan_propose(goal: str = "1"):
-    """A sample plan: a few trades chosen to make you good in a target year."""
-    lg = league()
+class PlanSettings(BaseModel):
+    keep: list[str] = []      # "kind:id" of yours it never trades away
+    sell: list[str] = []      # "kind:id" of yours you want moved
+    skip: list[int] = []      # roster ids it doesn't trade with
+    max_trades: int = goalplan.MAX_TRADES
+    spend: float = goalplan.MAX_FRANCHISE_DROP
+    deep: bool = False        # look ahead: slower, finds chains of trades
+
+
+class ProposeIn(PlanSettings):
+    goal: str = "1"
+    prefix: list[PlanTrade] = []  # trades you've already picked, in order
+    ban: list[PlanTrade] = []     # deals not to propose (turned down)
+
+
+def _propose(lg, goal: str, raw: dict) -> dict:
+    """A proposed plan for a goal and settings, cached per league build (a few dozen at most)."""
     if not lg.me:
         raise HTTPException(400, "Your username wasn't found in the league; check Settings.")
     if goal not in goalplan.GOALS:
         raise HTTPException(400, f"goal must be one of {', '.join(goalplan.GOALS)}")
-    return _memo(f"goalplan:{goal}", lg, lambda: _clean(goalplan.propose(lg, goal)))
+    O = goalplan.options(raw)
+    cache = _memo("goalplans", lg, dict)
+    key = (goal, json.dumps(O, sort_keys=True))
+    if key not in cache:
+        out = _clean(goalplan.propose(lg, goal, O))
+        while len(cache) >= 32:
+            cache.pop(next(iter(cache)))
+        cache[key] = out
+    return cache[key]
+
+
+@app.get("/api/plan/propose")
+def plan_propose(goal: str = "1"):
+    """A sample plan: a few trades chosen to make you good in a target year (default settings)."""
+    return _propose(league(), goal, {})
+
+
+@app.post("/api/plan/propose")
+def plan_propose_with(body: ProposeIn):
+    """A plan with your settings: keep, sell, skip, trades, franchise to spend, look ahead, and
+    trades you've already picked (prefix) or that were turned down (ban)."""
+    return _propose(league(), body.goal, body.model_dump())
+
+
+@app.post("/api/plan/compare")
+def plan_compare(body: PlanSettings):
+    """A plan for every goal with these settings, side by side (the franchise score at its best year)."""
+    lg = league()
+    rows = []
+    for goal in goalplan.COMPARE:
+        R = _propose(lg, goal, body.model_dump())
+        h = R["year_index"]
+        T, N, F = R.get("timeline"), R.get("now"), R["franchise_path"]
+        value = R.get("kind") == "franchise"
+        rows.append({"goal": goal, "kind": R.get("kind"), "resolved": R.get("resolved"), "label": R["label"], "year": R["year"], "year_index": h,
+                     "trades": len(R["trades"]),
+                     "rank": T["rank"] if T else [[R["start"]["rank"]], [R["end"]["rank"]]], "years": T["years"] if T else [R["year"]],
+                     "odds": None if value else ([R["start"]["odds"], R["end"]["odds"]] if h else ([N["playoff_pct"][0], N["playoff_pct"][1]] if N else None)),
+                     "strength": [R["start"]["strength"], R["end"]["strength"]], "franchise": R["franchise"]["score"],
+                     "franchise_then": [F["score"][0][h], F["score"][1][h]], "seconds": R.get("seconds")})
+    return {"rows": rows}
+
+
+@app.get("/api/plan/saved")
+def plan_saved():
+    """Your saved trade plan (kept on the server, so every device sees it) and Propose a plan's
+    settings. Trades still to do are checked against the league: done when they've happened,
+    stale when something in them has moved."""
+    lg = league()
+    lid = lg.cfg["league_id"]
+    data = store.load(lid)
+    P = data.get("plan") or {}
+    trades = P.get("trades") or []
+    if lg.me and trades:
+        trades, changed = plan.track(lg, trades)
+        if changed:
+            store.set_section(lid, "plan", {**P, "trades": [{k: v for k, v in t.items() if k not in ("stale", "when")} for t in trades]})
+    if lg.me and trades:  # when to make the ones still to do
+        todo = [i for i, t in enumerate(trades) if t.get("status", "todo") == "todo"]  # numbered as the page numbers them
+        T = timing.for_refs(lg, [trades[i] for i in todo], goalplan.goal_spec(P.get("goal")))
+        for i, w in zip(todo, (T or {}).get("trades") or []):
+            if w:
+                trades[i] = {**trades[i], "when": {k: w[k] for k in ("type", "label", "when", "date", "gain", "notes")}}
+    S = goalplan.options(data.get("plan_settings"))
+    return {"plan": {"trades": trades, "goal": P.get("goal"), "saved": P.get("saved")},
+            "settings": {k: v for k, v in S.items() if k not in ("prefix", "ban")}}
+
+
+class SavedTrade(PlanTrade):
+    status: str = "todo"            # todo | done | declined
+    at: str | None = None           # when it was done or declined
+    acc: float | None = None        # their acceptance odds when it went into the plan
+    names: dict[str, str] = {}      # "kind:id" -> name, for assets that later leave the league
+    manager: str | None = None
+
+
+class SavedPlan(BaseModel):
+    trades: list[SavedTrade] = []
+    goal: str | None = None         # the proposal goal it came from, if any
+
+
+@app.put("/api/plan/saved")
+def plan_save(body: SavedPlan):
+    for t in body.trades:
+        if t.status not in ("todo", "done", "declined"):
+            raise HTTPException(400, "status must be todo, done or declined")
+    if body.goal is not None and body.goal not in goalplan.GOALS:
+        raise HTTPException(400, "Unknown goal")
+    lid = league().cfg["league_id"]
+    store.set_section(lid, "plan", {"trades": [t.model_dump() for t in body.trades], "goal": body.goal,
+                                    "saved": dt.date.today().isoformat()})
+    return plan_saved()
+
+
+@app.put("/api/plan/settings")
+def plan_settings(body: PlanSettings):
+    S = goalplan.options(body.model_dump())
+    store.set_section(league().cfg["league_id"], "plan_settings", {k: v for k, v in S.items() if k not in ("prefix", "ban")})
+    return plan_saved()
 
 
 @app.post("/api/trade-impact")
@@ -573,7 +692,7 @@ def buylow_report():
 @app.get("/api/future")
 def future_report():
     lg = league()
-    return _memo("future", lg, lambda: _clean(future.analyze(lg)))
+    return _memo("future", lg, lambda: _clean(future.analyze(lg, odds=True)))
 
 
 @app.get("/api/pick-timing")

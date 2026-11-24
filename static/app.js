@@ -311,8 +311,8 @@ const todoOpen = i => !i.done && !(i.id && todo.done[i.id]);
 
 async function homeTodo(me, feedP) {
   const safe = p => Promise.resolve(p).then(x => x, () => null);
-  const [L, C, D, W, F] = await Promise.all([safe(api("/api/lineup")), safe(cachedApi("calendar", "/api/calendar")),
-    safe(cachedApi("deadline", "/api/deadline")), safe(pickupsData()), safe(feedP), todoLoadMarks()]);
+  const [L, C, D, W, F, , PL] = await Promise.all([safe(api("/api/lineup")), safe(cachedApi("calendar", "/api/calendar")),
+    safe(cachedApi("deadline", "/api/deadline")), safe(pickupsData()), safe(feedP), todoLoadMarks(), safe(planStore(true))]);
   const inSeason = !!(L && L.week);
   const O = inSeason ? null : await safe(cachedApi("offseason", "/api/offseason"));
   const host = $("#todo");
@@ -384,9 +384,24 @@ async function homeTodo(me, feedP) {
     const e = C.events.find(e => daysUntil(e.date) >= 0 && daysUntil(e.date) <= 21 && !/^Trade deadline/.test(e.title));
     if (e) items.push({ id: `cal:${e.date}:${strHash(e.title)}`, pri: 30, tone: "info", kicker: `Coming up · ${e.approx ? "around " : ""}${shortDate(e.date)}`, title: e.title, text: e.what, href: e.link || "#/calendar", cta: "Open" });
   }
-  const plan = loadPlan();
-  if (plan.length) items.push({ id: `plan:${wk}:${plan.length}`, pri: 20, tone: "info", kicker: "Trade plan", title: `${plan.length} trade${plan.length === 1 ? "" : "s"} in your plan`,
-    text: "See how they work together and which one to send first.", href: "#/plan", cta: "Plan" });
+  // The trade plan: its next step (it checks itself off when it happens), or what needs a look.
+  const steps = PL ? PL.trades.filter(t => t.status === "todo") : [];
+  const stale = steps.findIndex(t => t.stale && t.stale.length);
+  if (stale >= 0) items.push({ id: `plan:stale:${strHash(JSON.stringify(steps[stale].stale))}`, pri: 72, tone: "warn", kicker: "Trade plan",
+    title: "Your trade plan needs a look", text: `Trade ${stale + 1}: ${steps[stale].stale.join(" ")}`, href: "#/plan", cta: "Plan" });
+  else if (steps.length) {
+    // The first trade that's due now; if every one waits for a better time, the next of those.
+    const due = steps.findIndex(t => !t.when || t.when.type === "now");
+    const k = due >= 0 ? due : 0, t = steps[k], w = t.when;
+    const offer = `${t.manager || mgrName(t.b) || "them"} ${planNames(t, t.aGives)} for ${planNames(t, t.bGives)}`;
+    if (due >= 0) items.push({ id: `plan:next:${strHash(JSON.stringify([t.b, t.aGives, t.bGives]))}`, pri: w && /deadline/.test(w.when || "") ? 60 : 40, tone: "info",
+      kicker: `Trade plan · next step${steps.length > 1 ? ` (trade ${k + 1} of ${steps.length})` : ""}`,
+      title: `Offer ${offer}`,
+      text: `${w && /deadline/.test(w.when || "") ? "Now: the deadline is close. " : ""}${t.acc ? `About ${Math.round(t.acc)}% they'd accept, when you planned it. ` : ""}It checks itself off when the trade goes through.`, href: "#/plan", cta: "Plan" });
+    else items.push({ id: `plan:wait:${strHash(JSON.stringify([t.b, t.aGives, t.bGives]))}:${w.type}`, pri: 20, tone: "info",
+      kicker: `Trade plan · ${w.label.toLowerCase()}`, title: `Next trade: ${w.label.toLowerCase()} (${w.when})`,
+      text: `Trade ${k + 1}: offer ${offer}. ${(w.notes || [])[0] || ""}`, href: "#/plan", cta: "Plan" });
+  }
   if (!items.some(i => !i.done)) items.push({ id: `trade:${wk}`, pri: 10, tone: "info", kicker: "Trade", title: "Look for a trade",
     text: "Teams whose needs fit yours, with packages to offer each.", href: "#/partners", cta: "Find trades" });
 
@@ -784,7 +799,7 @@ async function runEval() {
   if (!tr.aGives.length && !tr.bGives.length) { out.innerHTML = `<p class="muted">Click players or picks on either side to build a trade.</p>`; return; }
   const tok = state.evalTok = (state.evalTok || 0) + 1;  // later async cards check they're still for this trade
   let r;
-  try { r = await api("/api/evaluate", { method: "POST", body: { a_rid: tr.a, a_gives: tr.aGives, b_rid: tr.b, b_gives: tr.bGives } }); }
+  try { [r] = await Promise.all([api("/api/evaluate", { method: "POST", body: { a_rid: tr.a, a_gives: tr.aGives, b_rid: tr.b, b_gives: tr.bGives } }), planStore().catch(() => null)]); }
   catch (e) { out.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; return; }
   if (tok !== state.evalTok) return;
   const [A, B] = r.sides;
@@ -831,10 +846,11 @@ async function runEval() {
   if (pb) pb.onclick = runPitch;
   wireOfferForm(tr);
   const pa = $("#plan-add");
-  if (pa) pa.onclick = () => {
+  if (pa) pa.onclick = async () => {
+    try { await planStore(); } catch (e) { toast(`Couldn't load your plan: ${e.message}`); return; }
     const plan = loadPlan();
-    plan.push({ b: tr.b, aGives: [...tr.aGives], bGives: [...tr.bGives] });
-    savePlan(plan);
+    plan.push(planEntry(tr.b, r.a_gives, r.b_gives, { acc: B.acceptance, manager: B.manager }));
+    await savePlan(plan);
     toast(`Added to your trade plan (${plan.length} trade${plan.length === 1 ? "" : "s"})`);
     runEval();
   };
@@ -2816,7 +2832,7 @@ Object.assign(HELP, {
   ask: "The best package of theirs that works for both sides: you gain at least 3% in team-context value, they'd accept about 45%+ of the time, and (when possible) it doesn't weaken their lineup for the rest of the season.",
   dropPct: "Today's DynastyProcess value vs. his highest value in the last 4 months.",
   roleShare: "Share of his team's opportunities at his position (targets and carries; pass attempts and runs for QBs) over his last 3 games vs. the season.",
-  strength: "Expected points per week of each team's best starting lineup that year, if nobody trades. Each player's projected dynasty value that year (along the age curves) becomes points the way it does for players at his position, value and age this season, in this league's scoring; Now uses redraft values. Weeks a player doesn't play count as 0, so backups project near 0. Picks become rookies after their draft, at whichever position helps that lineup most.",
+  strength: "Expected points per week of each team's best starting lineup that year, if nobody trades. Each player's projected dynasty value that year (along the age curves) becomes points the way it does for players at his position, value and age this season, in this league's scoring; Now uses redraft values. Weeks a player doesn't play count as 0, so backups project near 0. Picks become rookies after their draft, at whichever position helps that lineup most. Bench depth counts too: in the weeks a starter misses (byes, injuries), the best bench player who fits that slot plays, or a waiver pickup.",
   priceIndex: "How much more (or less) market value managers got back when they traded this kind of asset away, at trade-day values. Positive = this league pays above market for it.",
   pickIndex: "A pick's value that month compared with its own average over its last 11 months before the draft, averaged over past draft classes. Values are what the pick would buy in players.",
 });
@@ -2916,17 +2932,18 @@ async function viewFuture() {
       : `If nothing changes, you don't reach the playoff line within ${n - 1} years. Closest: <b>${esc(F.years[closest])}</b>, ${ppw(-S.gap[closest])} points a week short.`;
   }
   return `<div class="card"><h1>Rebuild timeline</h1>
-    <p class="muted">Every team's projected ${hint("lineup strength", HELP.strength)} over the next ${n - 1} years if nobody trades, in expected points a week. Players follow the age curves (expected value, including falling out of the league), and each value becomes points the way it does for players at that position, value and age this season. A backup projects near 0, so a team needs real starters, two QBs in superflex.
+    <p class="muted">Every team's projected ${hint("lineup strength", HELP.strength)} and ${hint("playoff odds", HELP.planOdds)} over the next ${n - 1} years if nobody trades, in expected points a week. Players follow the age curves (expected value, including falling out of the league), and each value becomes points the way it does for players at that position, value and age this season. A backup projects near 0, so a team needs real starters, two QBs in superflex.
       Draft picks become rookies after their draft. The playoff line is the ${F.playoff_teams}th-best team that year. Treat ranks as a guide to who will be good when, not as exact standings.</p>
     ${S ? `<p>${headline}</p><div class="tiles">${F.years.map((y, i) => `<div class="tile ${me.rank[i] <= F.playoff_teams ? "mine" : ""}"><div class="k">${esc(y)}</div><div class="v">#${me.rank[i]}</div>
-      <div class="d muted">${S.gap[i] >= 0 ? `${ppw(S.gap[i])} pts above` : `${ppw(-S.gap[i])} pts below`} the playoff line</div></div>`).join("")}</div>` : ""}
+      <div class="d muted">${S.gap[i] >= 0 ? `${ppw(S.gap[i])} pts above` : `${ppw(-S.gap[i])} pts below`} the playoff line</div>
+      ${me.odds && me.odds[i] != null ? `<div class="d muted">${oddsPct(me.odds[i])} playoff odds</div>` : ""}</div>`).join("")}</div>` : ""}
   </div>
   <div class="card" id="fu-target"></div>
   <div class="card"><h2>Points a week by year</h2><div id="fu-legend"></div><div id="fu-line"></div><p class="muted small">Highlighted: you, the playoff line, and the teams projected on top in ${esc(F.years[y2])}.</p></div>
   <div class="card"><h2>All teams</h2><div class="scroll"><table>
     <thead><tr><th>Team</th>${F.years.map(y => `<th class="num">${esc(y)}</th>`).join("")}<th class="num">Franchise value ${esc(F.years[y2])}</th></tr></thead>
     <tbody>${F.teams.map(t => `<tr class="${t.is_me ? "me" : ""}"><td><b>${esc(t.manager)}</b> ${windowBadge(t.window)}</td>
-      ${t.strength.map((v, i) => `<td class="num" data-sort="${-t.rank[i]}"><b>#${t.rank[i]}</b> <span class="muted small">${compact(v)}</span></td>`).join("")}
+      ${t.strength.map((v, i) => `<td class="num" data-sort="${-t.rank[i]}"><b>#${t.rank[i]}</b> <span class="muted small">${compact(v)}</span>${t.odds && t.odds[i] != null ? `<div class="muted small">${oddsPct(t.odds[i])} odds</div>` : ""}</td>`).join("")}
       <td class="num">${compact(t.franchise[y2])}</td></tr>`).join("")}</tbody></table></div></div>
   ${me ? `<div class="grid g2">
     <div class="card"><h2>Your core in ${esc(F.years[y2])}</h2><table data-nosort><thead><tr><th>Player</th>${F.years.map(y => `<th class="num">${esc(y)}</th>`).join("")}</tr></thead>
@@ -3547,25 +3564,30 @@ async function viewCalendar() {
 // of the roster and what left. V is one roster view from the server (future.roster_view).
 Object.assign(HELP, {
   ppw: "Expected fantasy points per week in this league's scoring. A player's projected dynasty value that year (along the age curves) becomes points the way it does for players at his position, value and age this season. Weeks a player doesn't play count as 0, so a backup projects near 0, and late in a career there's a growing chance he's done. This season uses redraft values. A rough guide: injuries and breakouts aren't in it.",
+  depth: "Starters miss weeks: byes and injuries, about 10-16% of them depending on the position (from this season's games played by each position's top players). In those weeks the best player on your bench who fits that slot starts, or a waiver pickup when nobody on your bench beats the wire. Those points are part of the lineup's projection. One backup can cover several starters, since they rarely miss the same week, so a third QB is worth something in superflex and a fourth almost nothing.",
   draftTargets: "Each pick drafted by then plays as a rookie at the position that adds most to that year's lineup: that's its target. The projection is a typical rookie's at that pick's value, so a hit does better and a bust worse. Hit rates come from past rookie classes. Prospect names are KeepTradeCut's devy rankings, from about where the pick is projected to land (# = rank in the class); who's really there is a guess, and Draft › Prep has the mock drafts.",
   startingQb: "A QB projected to score at least as much as the 30th-best QB does now: roughly an NFL starter. Plans never leave you fewer of these than your lineup needs (two in superflex) unless you already have fewer. A pick counts when the plan has you draft a QB with it.",
-  franchiseChange: "Franchise score: everything you own (players, and picks in the next 3 drafts) at today's values, vs. the league average (100). Trades move value between teams, so the average doesn't change. A proposed plan gives up 5 points at most.",
+  franchiseChange: "Franchise score: everything you own (players, and picks in the next 3 drafts) at today's values, vs. the league average (100). Trades move value between teams, so the average doesn't change. A proposed plan gives up no more than your setting (5 points unless you change it).",
 });
 const SLOT_SHORT = s => String(s).replace("SUPER_FLEX", "SF").replace("WRRB_FLEX", "W/R").replace("REC_FLEX", "W/T").replace("FLEX", "Flex");
 const ppw = v => (v == null ? "–" : (+v).toFixed(1));
 const newBadge = e => (e && e.new ? ' <span class="badge acc-Likely">new</span>' : "");
 function rosterViewHTML(V) {
   const when = V.year === "Now" ? "this season" : `in ${esc(V.year)}`;
-  const who = e => e.kind === "pick" ? `${esc(e.name)} <span class="muted small">as a ${esc(e.pos)}</span>` : `${posBadge(e.pos)} ${pName(e)}`;
+  const who = e => e.kind === "wire" ? '<span class="muted">a waiver pickup</span>'
+    : e.kind === "pick" ? `${esc(e.name)} <span class="muted small">as a ${esc(e.pos)}</span>` : `${posBadge(e.pos)} ${pName(e)}`;
   const was = e => `${esc(e.name)}${e.kind === "pick" ? ` (${esc(e.pos)})` : ""}, ${ppw(e.pts)}`;
   const key = e => `${e.kind}:${e.id}`;
   const starting = new Set(V.slots.filter(s => s.after).map(s => key(s.after)));
   const lineup = V.slots.map(s => {
     const a = s.after, b = s.before, moved = b && !starting.has(key(b));  // only who loses a starting spot
+    // Who plays in the weeks he misses: a column on wide screens, a line under him on phones.
+    const bk = a && a.backup ? `<span title="Starts in the ~${a.miss}% of weeks ${esc(a.name)} misses">${a.backup.name ? `${esc(a.backup.name)}${a.backup.kind === "pick" ? ` <span class="muted">as a ${esc(a.backup.pos)}</span>` : ""}` : '<span class="muted">waivers</span>'} <span class="muted">${ppw(a.backup.pts)}</span></span>` : "";
     return `<tr${a && a.new ? ' class="ra-new"' : ""}><td class="ra-slot">${esc(SLOT_SHORT(s.slot))}</td>
       <td>${a ? who(a) : '<span class="muted">nobody</span>'}${newBadge(a)}${a && a.age != null ? ` <span class="muted small">age ${Math.floor(a.age)}</span>` : ""}
-        ${moved ? `<div class="muted small">instead of ${was(b)}</div>` : ""}</td>
-      <td class="num">${a ? ppw(a.pts) : "–"}</td></tr>`;
+        ${moved ? `<div class="muted small">instead of ${was(b)}</div>` : ""}${bk ? `<div class="small ra-bk-inline">Backup: ${bk}</div>` : ""}</td>
+      <td class="num">${a ? ppw(a.pts) : "–"}</td>
+      <td class="small ra-backup">${bk}</td></tr>`;
   }).join("");
   const q = V.qb;
   const qbs = `${hint("Starting-caliber QBs", HELP.startingQb)}: <b>${q.after}</b>${q.after !== q.before ? ` (${q.before} without it)` : ""} of ${q.need} needed${q.from_picks ? `, ${q.from_picks} from the draft` : ""}.`;
@@ -3580,8 +3602,8 @@ function rosterViewHTML(V) {
   };
   const targeted = plays.filter(p => p.target), free = plays.filter(p => !p.target);
   return `<div class="ra">
-    <p class="small">${hint("Projected starting lineup", HELP.ppw)} ${when}: <b>${ppw(V.points[0])} → ${ppw(V.points[1])}</b> points a week. ${qbs}</p>
-    <div class="scroll"><table data-nosort class="ra-lineup"><thead><tr><th>Slot</th><th>Starter</th><th class="num">Pts/wk</th></tr></thead><tbody>${lineup}</tbody></table></div>
+    <p class="small">${hint("Projected starting lineup", HELP.ppw)} ${when}: <b>${ppw(V.points[0])} → ${ppw(V.points[1])}</b> points a week${V.depth ? `, ${ppw(V.depth[1])} of it from ${hint("bench depth", HELP.depth)}${V.depth[0] !== V.depth[1] ? ` (${ppw(V.depth[0])} without the trades)` : ""}` : ""}. ${qbs}</p>
+    <div class="scroll"><table data-nosort class="ra-lineup"><thead><tr><th>Slot</th><th>Starter</th><th class="num">Pts/wk</th><th class="ra-backup">${hint("Backup", HELP.depth)}</th></tr></thead><tbody>${lineup}</tbody></table></div>
     <h3>${hint("Draft targets", HELP.draftTargets)}</h3>
     ${targeted.length ? `<ul class="ra-picks">${targeted.map(target).join("")}</ul>` : ""}
     ${free.length ? `<p class="small">${targeted.length ? "The rest" : "Your picks"}: best player available, since your lineup ${when} is set without them: ${free.map(p => `<b>${esc(p.name)}</b>${newBadge(p)}`).join(", ")}.</p>` : ""}
@@ -3596,29 +3618,77 @@ function rosterViewHTML(V) {
 }
 
 // ---------------------------------------------------------------- trade plan
-// The plan lives in this browser (per league): a list of { b, aGives, bGives } with you as Team A.
-const planKey = () => `plan:${state.ov?.config?.league_id || ""}`;
-function loadPlan() { try { return JSON.parse(localStorage.getItem(planKey()) || "[]"); } catch { return []; } }
-function savePlan(p) { try { localStorage.setItem(planKey(), JSON.stringify(p)); } catch { /* private mode: the plan lasts until reload */ } }
+// The plan lives on the server (per league), so every device sees the same one:
+// { trades: [{ b, aGives, bGives, status: "todo" | "done" | "declined", at, acc, names, manager, stale }], goal, settings }.
+// loadPlan() is the trades still to do, in order, with you as Team A. Load it first with await planStore().
+const planKey = () => `plan:${state.ov?.config?.league_id || ""}`;  // where older versions kept it, in this browser
+const plan$ = { data: null, loading: null, saving: null };
+const planFromServer = S => ({ trades: (S.plan.trades || []).map(t => ({ b: t.b_rid, aGives: t.a_gives, bGives: t.b_gives, status: t.status || "todo",
+  at: t.at, acc: t.acc, names: t.names || {}, manager: t.manager, stale: t.stale, when: t.when })), goal: S.plan.goal ?? null, saved: S.plan.saved, settings: S.settings });
+const planToServer = t => ({ b_rid: t.b, a_gives: t.aGives, b_gives: t.bGives, status: t.status || "todo", at: t.at || null,
+  acc: t.acc ?? null, names: t.names || {}, manager: t.manager || null });
+const planToRef = t => ({ b_rid: t.b, a_gives: t.aGives, b_gives: t.bGives });
+const mgrName = rid => (state.ov?.teams || []).find(t => t.roster_id === rid)?.manager;
+const planNames = (t, refs) => refs.map(r => (t.names || {})[`${r.kind}:${r.id}`] || r.id).join(", ");  // plain text: escape it for HTML
+const sameTrade = (x, y) => x.b === y.b && JSON.stringify(x.aGives) === JSON.stringify(y.aGives) && JSON.stringify(x.bGives) === JSON.stringify(y.bGives);
+// A trade for the plan from a proposal, suggestion or evaluation: its sides, plus names (for when
+// something later leaves the league) and the odds they'd accept when it was planned.
+const planEntry = (b, give, get, extra = {}) => ({ b, aGives: give.map(a => ({ kind: a.kind, id: a.id })), bGives: get.map(a => ({ kind: a.kind, id: a.id })),
+  names: Object.fromEntries([...give, ...get].filter(a => a.name).map(a => [`${a.kind}:${a.id}`, a.name])), ...extra });
+async function planStore(force) {
+  if (plan$.saving) await plan$.saving;
+  if (plan$.data && !force) return plan$.data;
+  if (!plan$.loading) plan$.loading = (async () => {
+    let S = await api("/api/plan/saved");
+    let local = [];
+    try { local = JSON.parse(localStorage.getItem(planKey()) || "[]"); } catch { /* private mode */ }
+    if (local.length && !S.plan.trades.length)  // a plan kept in this browser before plans moved to the server: move it up once
+      S = await api("/api/plan/saved", { method: "PUT", body: { trades: local.map(planToServer), goal: null } });
+    if (local.length) try { localStorage.removeItem(planKey()); } catch { /* private mode */ }
+    plan$.data = planFromServer(S);
+    return plan$.data;
+  })().finally(() => { plan$.loading = null; });
+  return plan$.loading;
+}
+function loadPlan() { return (plan$.data?.trades || []).filter(t => t.status === "todo"); }
+// Set the trades still to do. Done and turned-down trades stay as history, unless fresh (a new plan).
+function savePlan(todo, opts = {}) {
+  const d = plan$.data || { trades: [], goal: null, settings: null };
+  d.trades = [...(opts.fresh ? [] : d.trades.filter(t => t.status !== "todo")), ...todo.map(t => ({ ...t, status: "todo", stale: undefined }))];
+  if ("goal" in opts) d.goal = opts.goal;
+  plan$.data = d;
+  return planPut();
+}
+function planPut() {
+  const d = plan$.data;
+  plan$.saving = api("/api/plan/saved", { method: "PUT", body: { trades: d.trades.map(planToServer), goal: d.goal ?? null } })
+    .then(S => { plan$.data = { ...planFromServer(S), settings: d.settings || S.settings }; }, e => toast(`Couldn't save your plan: ${e.message}`))
+    .finally(() => { plan$.saving = null; });
+  return plan$.saving;
+}
 
 async function viewPlan() {
   await overview();
+  const P = await planStore(true);  // fresh: trades may have gone through, or gone stale, since
   const plan = loadPlan();
+  if (state.planGoal == null && P.goal) state.planGoal = P.goal;
   const head = `<div class="card"><h1>Trade plan</h1>
-    <p class="muted">A rebuild is usually several trades. Add trades from <a href="#/trade">Evaluate</a> (you as Team A) and see them together: whether they clash, and what they do to your season, your rebuild timeline and your roster.
-      Trades run in order, so a later trade can send on something an earlier one brought in. The plan is saved in this browser.</p></div>`;
+    <p class="muted">A rebuild is usually several trades. Add trades from <a href="#/trade">Evaluate</a> (you as Team A), or let the app propose a plan below, and see them together: whether they clash, and what they do to your season, your rebuild timeline and your roster.
+      Trades run in order, so a later trade can send on something an earlier one brought in. Your plan is saved on the server, so your phone sees the same one, and a trade checks itself off when it goes through.</p></div>`;
+  const extra = planNoticeHTML(P, plan) + planHistoryHTML(P);
   if (!plan.length) {
-    setTimeout(() => wirePropose(plan), 0);
-    return head + `<div class="card"><p class="muted">Your plan is empty. Build a trade in <a href="#/trade">Evaluate</a> and click <b>Add to trade plan</b>, or let the app propose one below.</p></div>` + proposeCard(state.planGoal || "1");
+    setTimeout(() => { wirePlanNotices(); wirePropose(plan); }, 0);
+    return head + extra + `<div class="card"><p class="muted">${P.trades.length ? "Nothing left to do in your plan." : "Your plan is empty."} Build a trade in <a href="#/trade">Evaluate</a> and click <b>Add to trade plan</b>, or let the app propose one below.</p></div>` + proposeCard(state.planGoal || "1");
   }
-  const R = await api("/api/plan", { method: "POST", body: { trades: plan.map(t => ({ b_rid: t.b, a_gives: t.aGives, b_gives: t.bGives })) } });
+  const R = await api("/api/plan", { method: "POST", body: { trades: plan.map(planToRef), goal: P.goal } });
   setTimeout(() => wirePlan(plan, R), 0);
+  const W = R.timing ? R.timing.trades : [];
   const list = xs => xs.map(a => `${a.kind === "player" ? posBadge(a.pos) + " " : ""}${pName(a)} <span class="muted small">${fmt(a.value)}</span>`).join("<br>") || '<span class="muted small">nothing</span>';
   // Only show a change that's visible at the displayed precision.
   const arrow = (b, a, f = fmt, better = (x, y) => x > y) => `${f(b)} → <b>${f(a)}</b>${f(a) !== f(b) ? ` <span class="small ${better(a, b) ? "delta-pos" : "delta-neg"}">${a - b > 0 ? "+" : ""}${f(a - b)}</span>` : ""}`;
   const T = R.timeline, C = R.composition, N = R.now;
   const p1 = v => (+v).toFixed(1);
-  return head + `
+  return head + extra + `
   ${R.problems.length ? `<div class="warnbox"><b>Check these:</b><ul class="notes">${R.problems.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
   ${R.conflicts.length ? `<div class="card"><h2>${hint("Overlapping trades", HELP.planOverlap)}</h2>${R.conflicts.map(c => overlapHTML(c, list)).join("")}</div>` : ""}
   <div class="tiles" style="margin:0 0 16px">
@@ -3626,21 +3696,26 @@ async function viewPlan() {
     <div class="tile"><div class="k">Team-context gain</div><div class="v ${signCls(R.total.gain)}">${R.total.gain >= 0 ? "+" : ""}${fmt(R.total.gain)}</div><div class="d muted">sum over the trades</div></div>
     ${franchiseTile(R.franchise)}
     ${T.years.slice(1).map((y, i) => `<div class="tile ${T.rank[1][i + 1] <= T.playoff_teams ? "mine" : ""}"><div class="k">${esc(y)} rank</div><div class="v">#${T.rank[0][i + 1]} → #${T.rank[1][i + 1]}</div>
-      <div class="d muted">${ppw(T.strength[0][i + 1])} → ${ppw(T.strength[1][i + 1])} points a week</div></div>`).join("")}
+      <div class="d muted">${ppw(T.strength[0][i + 1])} → ${ppw(T.strength[1][i + 1])} points a week</div>
+      ${T.odds ? `<div class="d muted">playoff odds ${oddsPct(T.odds[0][i + 1])} → ${oddsPct(T.odds[1][i + 1])}</div>` : ""}</div>`).join("")}
   </div>
   <div class="card"><h2>Trades, in order</h2>
-    <div class="scroll"><table data-nosort><thead><tr><th>#</th><th>With</th><th>You give</th><th>You get</th><th class="num">Market</th><th class="num">Your gain</th><th class="num">They accept</th><th></th></tr></thead>
-      <tbody>${R.trades.map((t, i) => `<tr><td>${i + 1}</td>${t.skipped ? `<td colspan="6" class="muted">${esc(t.manager || "")}: skipped (see above)</td>` : `
+    ${R.timing ? scheduleHTML(R.timing.schedule, R.timing.locked) : ""}
+    <div class="scroll"><table data-nosort><thead><tr><th>#</th><th>With</th><th>You give</th><th>You get</th><th class="num">Market</th><th class="num">Your gain</th><th class="num">They accept</th><th>${hint("When", HELP.planTiming)}</th><th></th></tr></thead>
+      <tbody>${R.trades.map((t, i) => `<tr><td>${i + 1}</td>${t.skipped ? `<td colspan="7" class="muted">${esc(t.manager || "")}: skipped (see above)</td>` : `
         <td><a href="#/team/${t.roster_id}">${esc(t.manager)}</a></td><td>${list(t.give)}</td><td>${list(t.get)}</td>
         <td class="num ${signCls(t.market_pct)}">${pct(t.market_pct, 0)}</td><td class="num ${signCls(t.gain_pct)}">${pct(t.gain_pct, 0)}</td>
-        <td class="num">~${t.acceptance}% <div class="muted small">${esc(t.acceptance_label)}</div></td>`}
+        <td class="num">~${t.acceptance}% <div class="muted small">${esc(t.acceptance_label)}</div>${plan[i] && plan[i].acc != null && Math.abs(plan[i].acc - t.acceptance) >= 10 ? `<div class="muted small">was ~${Math.round(plan[i].acc)}% when planned</div>` : ""}</td>
+        <td class="small">${W[i] ? `${whenBadge(W[i])}${W[i].when ? `<div class="muted small">${esc(W[i].when)}</div>` : ""}` : "–"}</td>`}
         <td class="small"><button data-up="${i}" ${i ? "" : "disabled"} aria-label="Move up">↑</button> <button data-down="${i}" ${i < R.trades.length - 1 ? "" : "disabled"} aria-label="Move down">↓</button>
-          <button data-edit="${i}">Edit</button> <button data-remove="${i}">Remove</button></td></tr>`).join("")}</tbody></table></div>
+          <button data-edit="${i}">Edit</button> <button data-remove="${i}">Remove</button>${t.skipped ? "" : ` <button data-declined="${i}" title="Log it as turned down and take it out of the plan">They said no</button>`}</td></tr>`).join("")}</tbody></table></div>
+    ${W.some(w => w && w.notes && w.notes.length) ? `<details class="note-fold"><summary>Why these times</summary><ul class="notes">${W.map((w, i) => w && w.notes && w.notes.length ? `<li><b>Trade ${i + 1}</b> (${esc(w.label.toLowerCase())}): ${w.notes.map(esc).join(" ")}</li>` : "").join("")}</ul></details>` : ""}
     <div class="row"><button id="plan-clear">Clear plan</button><span class="muted small">Edit opens the trade in Evaluate and takes it out of the plan; add it back when you're done.</span></div></div>
   <div class="grid g2">
-    <div class="card"><h2>Rebuild timeline</h2><table data-nosort><thead><tr><th>Year</th><th class="num">${hint("Points a week", HELP.strength)}</th><th class="num">Rank</th><th class="num">Playoff line</th></tr></thead>
+    <div class="card"><h2>Rebuild timeline</h2><div class="scroll"><table data-nosort><thead><tr><th>Year</th><th class="num">${hint("Points a week", HELP.strength)}</th><th class="num">Rank</th><th class="num">${hint("Playoff odds", HELP.planOdds)}</th><th class="num">Playoff line</th></tr></thead>
       <tbody>${T.years.map((y, i) => `<tr><td><b>${esc(y)}</b></td><td class="num">${arrow(T.strength[0][i], T.strength[1][i], p1)}</td>
-        <td class="num">#${T.rank[0][i]} → <b>#${T.rank[1][i]}</b></td><td class="num">${p1(T.playoff_line[i])}</td></tr>`).join("")}</tbody></table>
+        <td class="num">#${T.rank[0][i]} → <b>#${T.rank[1][i]}</b></td>
+        <td class="num">${T.odds && T.odds[0][i] != null ? `${oddsPct(T.odds[0][i])} → <b>${oddsPct(T.odds[1][i])}</b>` : "–"}</td><td class="num">${p1(T.playoff_line[i])}</td></tr>`).join("")}</tbody></table></div>
       <p class="muted small">Other teams' rosters change too where they're in the plan. Top ${T.playoff_teams} make the playoffs.</p></div>
     <div class="card"><h2>This season</h2>${N ? `<table data-nosort><tbody>
       <tr><td>Playoff odds</td><td class="num">${arrow(N.playoff_pct[0], N.playoff_pct[1], v => Math.round(v) + "%")}</td></tr>
@@ -3670,10 +3745,10 @@ const franchiseTile = F => F ? `<div class="tile"><div class="k">${hint("Franchi
   <div class="v">${F.score[0]} → ${F.score[1]}</div><div class="d muted">#${F.rank[0]} → #${F.rank[1]} of ${F.teams}</div></div>` : "";
 
 // Your roster after the saved plan, one year at a time (default: the proposal goal's year).
-const PLAN_YEAR = { now: 0, 1: 1, 2: 2, 3: 3 };
+const PLAN_YEAR = { now: 0, 1: 1, 2: 2, 3: 3, "franchise-0": 0, "franchise-1": 1, "franchise-2": 2, "franchise-3": 3 };
 function planRosterCard(R) {
   if (!R.rosters || !R.rosters.length) return "";
-  const yi = Math.min(state.planRosterYear ?? PLAN_YEAR[state.planGoal || "1"] ?? 1, R.rosters.length - 1);
+  const yi = Math.min(state.planRosterYear ?? PLAN_YEAR[plan$.data?.goal || state.planGoal || "1"] ?? 1, R.rosters.length - 1);
   return `<div class="card" id="plan-roster"><div class="row spread"><h2>Your roster after the plan</h2>
       <div class="row" role="group" aria-label="Year">${R.rosters.map((V, i) => `<button class="chip ${i === yi ? "on" : ""}" data-ry="${i}" aria-pressed="${i === yi}">${V.year === "Now" ? "This season" : esc(V.year)}</button>`).join("")}</div></div>
     <div id="plan-roster-body">${rosterViewHTML(R.rosters[yi])}</div></div>`;
@@ -3694,7 +3769,7 @@ async function loadPlanNext(plan) {
     <p class="muted small">"Open in evaluator" scores the trade on today's rosters, so its numbers can differ from these.</p>`;
   $$("[data-next]").forEach(b => b.onclick = () => {
     const s = R.suggestions[+b.dataset.next];
-    savePlan([...plan, { b: s.roster_id, aGives: s.give.map(a => ({ kind: a.kind, id: a.id })), bGives: s.get.map(a => ({ kind: a.kind, id: a.id })) }]);
+    savePlan([...plan, planEntry(s.roster_id, s.give, s.get, { acc: s.eval?.sides?.[1]?.acceptance ?? null, manager: s.manager })]);
     toast(`Added to your trade plan (${plan.length + 1} trades)`);
     route();
   });
@@ -3754,76 +3829,369 @@ function wirePlan(plan, R) {
     savePlan(plan.filter((_, j) => j !== i));
     openInEvaluator({ b: t.b, aGives: t.aGives, bGives: t.bGives });
   });
+  $$("[data-declined]").forEach(b => b.onclick = () => planDeclined(plan, +b.dataset.declined));
   const c = $("#plan-clear");
-  if (c) c.onclick = () => { if (confirm("Clear every trade from your plan?")) save([]); };
+  if (c) c.onclick = () => { if (confirm("Clear every trade from your plan?")) { savePlan([], { fresh: true, goal: null }); route(); } };
+  wirePlanNotices();
   loadPlanNext(plan);
   wirePropose(plan);
 }
 
-// ---- a proposed plan for a goal year
-HELP.planPropose = "A few trades picked to make you good in the year you choose. The target is your projected starting lineup's points per week that year (the rebuild timeline's model: players age along the age curves, picks become rookies at whichever position helps most), plus some weight on what your whole roster is worth today, so the plan doesn't empty the cupboard for a point a week. Win now uses this season's production instead. A plan never leaves you fewer starting-caliber QBs that year than you need (two in superflex); a pick counts only if you'd draft a QB with it who projects as a starter by then. It gives up 5 points of franchise score at most, and no trade overpays by more than 30% at market. Trades are added one at a time, each the best expected gain (your gain toward the goal x the chance they accept) with the league re-projected after the ones before it. Partners judge each deal by their own team and the calculators they seem to use, as in Find trades.";
-const PLAN_GOALS = [["now", "Win now"], ["1", 1], ["2", 2], ["3", 3]];
+// What needs a look: trades gone stale (something in them has moved), or one just turned down.
+function planNoticeHTML(P, plan) {
+  const out = [], stale = plan.map((t, i) => [t, i]).filter(([t]) => t.stale && t.stale.length);
+  const can = !!P.goal, toward = can ? `toward ${esc(goalLabel(P.goal))}` : "";
+  if (stale.length) {
+    const i0 = stale[0][1];
+    out.push(`<div class="warnbox"><b>Your plan needs a look.</b><ul class="notes">${stale.map(([t, i]) => `<li>Trade ${i + 1} with ${esc(t.manager || mgrName(t.b) || "them")}: ${t.stale.map(esc).join(" ")}</li>`).join("")}</ul>
+      <div class="row" style="margin-top:6px">${can ? `<button class="primary" data-rebuild="${i0}">Rebuild the plan from trade ${i0 + 1}</button>` : ""}<button data-drop-stale>Remove ${stale.length === 1 ? "it" : "them"}</button>
+        <span class="muted small">${can ? `Keeps the trades before it and finds new ones ${toward}.` : "Or find replacements in Propose a plan below."}</span></div></div>`);
+  }
+  const d = state.planDeclinedAt;
+  if (d && !stale.length) {
+    out.push(`<div class="card plan-notice"><p><b>Trade ${d.index + 1} with ${esc(d.manager)}</b> is logged as turned down (their trade profile learns from it) and out of your plan.</p>
+      <div class="row">${can ? `<button class="primary" data-rebuild="${d.index}">Rebuild the rest of the plan</button>` : ""}<button data-dismiss-declined>Dismiss</button>
+        <span class="muted small">${can ? `Keeps the trades before it and finds new ones ${toward}; that deal won't come back.` : "Find a replacement in Propose a plan below."}</span></div></div>`);
+  }
+  return out.join("");
+}
+// Trades that went through (checked off when the players and picks moved) and ones turned down.
+function planHistoryHTML(P) {
+  const done = P.trades.filter(t => t.status === "done"), no = P.trades.filter(t => t.status === "declined");
+  if (!done.length && !no.length) return "";
+  const line = t => `<li>${esc(t.manager || mgrName(t.b) || "")}: ${esc(planNames(t, t.aGives))} for ${esc(planNames(t, t.bGives))}${t.at ? ` <span class="muted small">· ${esc(shortDate(t.at))}</span>` : ""}</li>`;
+  return `<div class="card"><h2>Plan progress</h2>
+    ${done.length ? `<p class="small"><b>Done (${done.length})</b>, checked off when the players and picks moved:</p><ul class="notes plan-done">${done.map(line).join("")}</ul>` : ""}
+    ${no.length ? `<details class="note-fold"><summary>Turned down (${no.length})</summary><ul class="notes">${no.map(line).join("")}</ul></details>` : ""}
+    <div class="row"><button data-clear-history>Clear these</button></div></div>`;
+}
+function wirePlanNotices() {
+  $$("[data-rebuild]").forEach(b => b.onclick = () => planRebuild(+b.dataset.rebuild, b));
+  const ds = $("[data-drop-stale]");
+  if (ds) ds.onclick = () => { savePlan(loadPlan().filter(t => !(t.stale && t.stale.length))); route(); };
+  const dd = $("[data-dismiss-declined]");
+  if (dd) dd.onclick = () => { state.planDeclinedAt = null; route(); };
+  const ch = $("[data-clear-history]");
+  if (ch) ch.onclick = () => { plan$.data.trades = loadPlan(); planPut().then(route); };
+}
+// They turned it down: log it (their trade profile learns from it) and take it out of the plan.
+async function planDeclined(plan, i) {
+  const t0 = plan[i], who = t0.manager || mgrName(t0.b) || "them";
+  if (!confirm(`Did ${who} turn down trade ${i + 1}? It's logged as a declined offer, which their trade profile learns from, and taken out of your plan.`)) return;
+  toast("Logging it and updating their profile…");
+  try {
+    await api("/api/offers", { method: "POST", body: { b_rid: t0.b, a_gives: t0.aGives, b_gives: t0.bGives, date: localToday(), sent_by: "me", outcome: "declined", note: "From the trade plan" } });
+    invalidate();
+  } catch (e) { toast(`Couldn't log the offer (${e.message}); it's still out of your plan.`); }
+  // The plan as it is now (it may have been saved again since this page was drawn): find the trade by what's in it.
+  const k = loadPlan().findIndex(x => sameTrade(x, t0));
+  if (k >= 0) {
+    const t = loadPlan()[k];
+    t.status = "declined"; t.at = localToday();
+    state.planDeclinedAt = { index: k, manager: who };
+    await planPut();
+  }
+  route();
+}
+// Keep the trades before `from`, and find new ones after them toward the plan's goal (turned-down deals stay out).
+async function planRebuild(from, btn) {
+  const P = plan$.data, plan = loadPlan();
+  const keep = plan.slice(0, from).filter(t => !(t.stale && t.stale.length));
+  const ban = P.trades.filter(t => t.status === "declined").map(planToRef);
+  if (btn) { btn.disabled = true; btn.textContent = planSettings().deep ? "Rebuilding (looking ahead)…" : "Rebuilding…"; }
+  try {
+    const R = await api("/api/plan/propose", { method: "POST", body: { ...planSettings(), goal: P.goal, prefix: keep.map(planToRef), ban } });
+    await savePlan(R.trades.map(t => planEntry(t.b_rid, t.give, t.get, { acc: t.acceptance, manager: t.manager })));
+    state.planDeclinedAt = null;
+    const k = R.trades.length - keep.length;
+    toast(k > 0 ? `Plan rebuilt: ${k} new trade${k === 1 ? "" : "s"} after the first ${keep.length}` : "No new trades fit; the plan keeps the trades before it.");
+  } catch (e) { toast(e.message); }
+  route();
+}
+
+// ---- a proposed plan for a goal year, with your settings
+Object.assign(HELP, {
+  planPropose: "A few trades picked to make you good in the year you choose, or to raise your franchise score (see its own help). Each trade says when to make it. The target is your projected starting lineup's points per week that year (the rebuild timeline's model: players age along the age curves, picks become rookies at whichever position helps most, the bench covers missed weeks), plus some weight on what your whole roster is worth today, so the plan doesn't empty the cupboard for a point a week. Win now uses this season's production instead. A plan never leaves you fewer starting-caliber QBs that year than you need (two in superflex); a pick counts only if you'd draft a QB with it who projects as a starter by then. It gives up no more franchise score than you allow, and no trade overpays by more than 30% at market. Trades are added one at a time, each the best expected gain (your gain toward the goal x the chance they accept) with the league re-projected after the ones before it; when two are close, the one that raises your playoff odds more wins. Partners judge each deal by their own team and the calculators they seem to use, as in Find trades.",
+  planOdds: "Chance of making the playoffs that year, from 300 simulated seasons. Each player's value moves the way similar players' values have over that many years (busts included, and players who beat the average), then becomes points, and each team starts its best lineup; then a season's luck. Young rosters and picks have more upside and more risk. This season's odds come from the season simulation with the real schedule. A guide, not a promise: it doesn't know about trades other managers will make.",
+  planSpend: "Franchise score is everything you own at today's values vs. the league average (100). This caps how much of it the whole plan may give up. None means every trade has to keep your total value level or better.",
+  planDeep: "Look ahead keeps several partial plans going at once and tries chains of trades (sell two players for a pick, then package that pick for a star), and lets a player you just got be traded again. It keeps whichever finished plan gives the best playoff odds in your target year (the quick plan is one of the candidates, so it's never worse), but it takes several times longer to build.",
+  planKeepSell: "Keep: never traded away. Sell: you want them moved; the plan treats them as already gone and moves them first when a partner would likely accept. Skip: managers the plan won't trade with.",
+  planBackups: "The next-best trades from the same point in the plan, with other managers where possible. If an offer is turned down, use one of these instead and the rest of the plan is rebuilt around it.",
+  planCompare: "The quick plan for each goal with your settings, side by side: how many trades, your lineup rank each year before and after, your playoff odds in the target year, and your franchise score after (for the franchise score goal, also in the year it aims for).",
+  planFranchiseGoal: "Aim the plan at your franchise score instead of a season: everything you own, valued as projected for that year (players along the age curves, picks turning into rookies), vs. the league average (100). There's no lineup in it, so the plan can cost you points. Trades are close to fair at today's prices, so the score can't rise much right away: the room is in selling what's about to lose value for what's about to gain it, which shows a year or more out. Best year builds a plan for each year and takes the earliest that gets at least three quarters of the biggest gain any year offers. Like every plan, it keeps your starting-caliber QBs (two in superflex) and gives up no more of today's franchise score than you allow.",
+  planTiming: "When to make each trade, from how both sides' values usually move until then: players along their age curves, and through the calendar (each position and age group's usual high and low months; next year's picks rise toward the draft). The plan waits only when that gets you at least 5% more for what you give; otherwise sooner is better, since a deal can disappear. Trades are locked from the deadline until the championship ends, a pick has to move before its rookie draft, a trade that sends on something an earlier one brings in comes after it, and for a season goal, trades land before that season starts. Waiting means the same pieces should fetch more then: re-check the trade in Evaluate at the time.",
+});
+const PLAN_GOALS = ["now", "1", "2", "3", "franchise"];
+const FR_GOALS = ["franchise", "franchise-0", "franchise-1", "franchise-2", "franchise-3"];
+const planYear = n => (state.ov?.league?.season || new Date().getFullYear()) + n;
+const isFrGoal = g => String(g || "").startsWith("franchise");
+const frYear = g => g === "franchise" ? null : +String(g).split("-")[1];
+const frWhen = g => frYear(g) ? `in ${planYear(frYear(g))}` : "now";
+const goalName = g => g === "now" ? "Win now" : g === "franchise" ? "Franchise score" : isFrGoal(g) ? `Franchise score ${frWhen(g)}` : `Compete in ${planYear(+g)}`;
+const goalLabel = g => g === "now" ? "winning now" : g === "franchise" ? "raising your franchise score" : isFrGoal(g) ? `raising your franchise score ${frWhen(g)}` : `competing in ${planYear(+g)}`;
+// The goal chips, and for the franchise score, which year to score it in.
+function goalRowsHTML(goal) {
+  const top = PLAN_GOALS.map(k => { const on = k === "franchise" ? isFrGoal(goal) : k === goal; return `<button class="chip ${on ? "on" : ""}" data-goal="${k}" aria-pressed="${on}">${goalName(k)}</button>`; }).join("");
+  const sub = isFrGoal(goal) ? `<div class="row plan-fr-years" role="group" aria-label="Franchise score year"><span class="muted small">${hint("Score it in", HELP.planFranchiseGoal)}</span>
+    ${FR_GOALS.map(k => `<button class="chip ${k === goal ? "on" : ""}" data-goal="${k}" aria-pressed="${k === goal}">${k === "franchise" ? "Best year" : frYear(k) ? planYear(frYear(k)) : "Now"}</button>`).join("")}</div>` : "";
+  return `<div class="row" role="group" aria-label="Goal">${top}</div>${sub}`;
+}
+// When to make a trade: the window, and why (timing.py).
+const whenBadge = w => w && w.type ? `<span class="badge when when-${esc(w.type)}">${esc(w.label)}</span>` : w ? `<span class="badge when when-late">${esc(w.label)}</span>` : "";
+const whenHTML = (w, n = 3) => w ? `<div class="plan-when small">${hint("When", HELP.planTiming)}: ${whenBadge(w)}${w.when ? ` <span class="muted">${esc(w.when)}</span>` : ""}
+  ${(w.notes || []).length ? `<ul class="notes">${w.notes.slice(0, n).map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</div>` : "";
+const scheduleHTML = (S, locked) => S && S.length ? `<p class="small plan-sched"><b>${hint("When", HELP.planTiming)}:</b> ${S.map(g => `${whenBadge(g)} <span class="muted">${esc(g.when)}</span>: trade${g.trades.length > 1 ? "s" : ""} ${g.trades.join(", ")}`).join(" · ")}${locked ? ' <span class="muted">(trades are locked until the championship ends)</span>' : ""}</p>` : "";
+const oddsPct = v => v == null ? "–" : `${Math.round(v)}%`;
+const PLAN_DEFAULTS = { keep: [], sell: [], skip: [], max_trades: 4, spend: 5, deep: false };
+const planSettings = () => ({ ...PLAN_DEFAULTS, ...(plan$.data?.settings || {}) });
+const planDraft = () => state.planDraft || (state.planDraft = JSON.parse(JSON.stringify(planSettings())));
+const sameSettings = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
 function proposeCard(goal) {
-  const yr = n => (state.ov?.league?.season || new Date().getFullYear()) + n;
   return `<div class="card" id="plan-propose"><h2>${hint("Propose a plan", HELP.planPropose)}</h2>
-    <p class="muted small">Pick a goal and get a sample set of trades built around it. Nothing changes until you add it to your plan.</p>
-    <div class="row" role="group" aria-label="Goal">${PLAN_GOALS.map(([k, n]) => `<button class="chip ${k === goal ? "on" : ""}" data-goal="${k}" aria-pressed="${k === goal}">${typeof n === "number" ? `Compete in ${yr(n)}` : n}</button>`).join("")}</div>
-    <div id="plan-propose-body"><p class="muted small">Building a plan…</p></div></div>`;
+    <p class="muted small">Pick a goal and get a set of trades built around it, with when to make each one. Nothing changes until you add it to your plan.</p>
+    <div id="plan-goals">${goalRowsHTML(goal)}</div>
+    <div id="plan-settings">${planSettingsHTML()}</div>
+    <div id="plan-propose-body"><p class="muted small">Building a plan…</p></div></div>
+  <div class="card" id="plan-compare">${compareStubHTML()}</div>`;
+}
+function planSettingsHTML() {
+  const D = planDraft(), n = D.keep.length + D.sell.length + D.skip.length;
+  return `<div class="ps">
+    <label class="field">Trades, at most <select id="ps-max">${[1, 2, 3, 4, 5, 6].map(k => `<option value="${k}" ${k === D.max_trades ? "selected" : ""}>${k}</option>`).join("")}</select></label>
+    <label class="field">${hint("Franchise score to spend", HELP.planSpend)} <select id="ps-spend">${[0, 2, 5, 10, 15].map(k => `<option value="${k}" ${k === D.spend ? "selected" : ""}>${k ? `up to ${k} points` : "none"}</option>`).join("")}</select></label>
+    <label class="ps-deep"><input type="checkbox" id="ps-deep" ${D.deep ? "checked" : ""}> ${hint("Look ahead", HELP.planDeep)}</label>
+  </div>
+  <p class="small ps-warn" id="ps-deep-warn" ${D.deep ? "" : "hidden"}>Look ahead is on: plans take several times longer to build (often 20 to 60 seconds), in exchange for more advanced plans that chain trades together.</p>
+  <details class="note-fold" id="ps-more" ${state.planMoreOpen ? "open" : ""}><summary>${hint("Keep, sell and skip", HELP.planKeepSell)} <span class="muted small" id="ps-count">(${n ? `${n} set` : "none set"})</span></summary><div id="ps-assets"><p class="muted small">Loading your roster…</p></div></details>
+  <div class="row ps-apply" id="ps-apply-row" ${sameSettings(D, planSettings()) ? "hidden" : ""}><button class="primary" id="ps-apply">Update the plan</button><button id="ps-reset">Undo changes</button><span class="muted small">Your settings changed.</span></div>`;
+}
+// Your players and picks with Keep / Open / Sell, and managers to skip.
+async function loadPlanAssets() {
+  const host = $("#ps-assets");
+  if (!host) return;
+  let T;
+  try { T = await teamData(state.ov.me); } catch (e) { host.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; return; }
+  if (!host.isConnected) return;
+  const D = planDraft();
+  const assets = [...T.players, ...T.picks].filter(a => a.value > 0).sort((a, b) => b.value - a.value);
+  const mode = k => D.keep.includes(k) ? "keep" : D.sell.includes(k) ? "sell" : "";
+  host.innerHTML = `<div class="scroll ps-list"><table data-nosort><thead><tr><th>Your players and picks</th><th class="num">Value</th><th></th></tr></thead><tbody>
+    ${assets.map(a => { const k = `${a.kind}:${a.id}`, m = mode(k); return `<tr><td>${a.kind === "player" ? posBadge(a.pos) + " " : ""}${esc(a.name)}${a.kind === "player" && a.age ? ` <span class="muted small">${Math.floor(a.age)}</span>` : ""}</td><td class="num">${fmt(a.value)}</td>
+      <td><div class="seg" role="radiogroup" aria-label="${esc(a.name)}">${[["keep", "Keep"], ["", "Open"], ["sell", "Sell"]].map(([v, l]) => `<button type="button" role="radio" aria-checked="${m === v}" class="${m === v ? "on" : ""}" data-ks="${v}" data-key="${esc(k)}">${l}</button>`).join("")}</div></td></tr>`; }).join("")}
+    </tbody></table></div>
+    <h3>Managers to skip</h3>
+    <div class="row">${state.ov.teams.filter(t => t.roster_id !== state.ov.me).map(t => `<button class="chip ${D.skip.includes(t.roster_id) ? "on" : ""}" data-skip="${t.roster_id}" aria-pressed="${D.skip.includes(t.roster_id)}">${esc(t.manager)}</button>`).join("")}</div>`;
+  host.querySelectorAll("[data-ks]").forEach(b => b.onclick = () => {
+    const k = b.dataset.key, v = b.dataset.ks, D = planDraft();
+    D.keep = D.keep.filter(x => x !== k); D.sell = D.sell.filter(x => x !== k);
+    if (v) D[v].push(k);
+    b.parentElement.querySelectorAll("[data-ks]").forEach(x => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-checked", on); });
+    planDirty();
+  });
+  host.querySelectorAll("[data-skip]").forEach(b => b.onclick = () => {
+    const r = +b.dataset.skip, D = planDraft();
+    D.skip = D.skip.includes(r) ? D.skip.filter(x => x !== r) : [...D.skip, r];
+    b.classList.toggle("on", D.skip.includes(r)); b.setAttribute("aria-pressed", D.skip.includes(r));
+    planDirty();
+  });
+}
+function planDirty() {
+  const D = planDraft();
+  D.keep.sort(); D.sell.sort(); D.skip.sort((a, b) => a - b);
+  const row = $("#ps-apply-row"), n = D.keep.length + D.sell.length + D.skip.length, c = $("#ps-count");
+  if (row) row.hidden = sameSettings(D, planSettings());
+  if (c) c.textContent = `(${n ? `${n} set` : "none set"})`;
+}
+function wirePlanSettings(plan) {
+  const mx = $("#ps-max"), sp = $("#ps-spend"), dp = $("#ps-deep"), more = $("#ps-more");
+  if (mx) mx.onchange = () => { planDraft().max_trades = +mx.value; planDirty(); };
+  if (sp) sp.onchange = () => { planDraft().spend = +sp.value; planDirty(); };
+  if (dp) dp.onchange = () => { planDraft().deep = dp.checked; $("#ps-deep-warn").hidden = !dp.checked; planDirty(); };
+  if (more) {
+    more.ontoggle = () => { state.planMoreOpen = more.open; if (more.open) loadPlanAssets(); };
+    if (more.open) loadPlanAssets();
+  }
+  const redraw = () => { $("#plan-settings").innerHTML = planSettingsHTML(); wirePlanSettings(plan); };
+  const ap = $("#ps-apply");
+  if (ap) ap.onclick = async () => {
+    ap.disabled = true;
+    try {
+      const S = await api("/api/plan/settings", { method: "PUT", body: planDraft() });
+      if (plan$.data) plan$.data.settings = S.settings;
+      state.planDraft = null; state.planPrefix = null;
+      redraw();
+      loadPropose(plan);
+      if (state.planCompareOpen) loadCompare();
+    } catch (e) { toast(e.message); ap.disabled = false; }
+  };
+  const rs = $("#ps-reset");
+  if (rs) rs.onclick = () => { state.planDraft = null; redraw(); };
+}
+// The franchise score's best year: the plan for each year, side by side.
+function frChoicesHTML(R) {
+  return `<div class="plan-best"><p class="small"><b>${hint("Best year", HELP.planFranchiseGoal)}: ${esc(R.year === "Now" ? "now" : R.year)}.</b> ${esc(R.best_why || "")}</p>
+    <div class="scroll"><table data-nosort class="plan-cmp"><thead><tr><th>Score it in</th><th class="num">Trades</th><th class="num">Score that year</th><th class="num">Gain</th><th></th></tr></thead>
+    <tbody>${R.choices.map(c => `<tr class="${c.chosen ? "me" : ""}"><td><b>${esc(c.year)}</b></td><td class="num">${c.trades}</td>
+      <td class="num">${c.score[0]} → <b>${c.score[1]}</b><div class="muted small">#${c.rank[0]} → #${c.rank[1]}</div></td>
+      <td class="num ${signCls(c.gain)}">${c.gain > 0 ? "+" : ""}${c.gain.toFixed(1)}</td>
+      <td>${c.chosen ? '<span class="muted small">best</span>' : `<button class="small" data-fr-goal="${c.goal}">Show</button>`}</td></tr>`).join("")}</tbody></table></div></div>`;
+}
+function wireFrChoices(host) {
+  host.querySelectorAll("[data-fr-goal]").forEach(b => b.onclick = () => {
+    const g = $(`#plan-goals [data-goal="${b.dataset.frGoal}"]`);
+    if (g) g.click();
+  });
 }
 async function loadPropose(plan) {
   const host = $("#plan-propose-body");
   if (!host) return;
-  const goal = state.planGoal || "1";
+  const goal = state.planGoal || "1", S = planSettings();
+  const pre = state.planPrefix && state.planPrefix.goal === goal ? state.planPrefix : null;
+  const body = { goal, ...S, prefix: pre ? pre.refs : [], ban: [] };
+  const tok = state.proposeTok = JSON.stringify(body);
+  host.innerHTML = `<p class="muted small" aria-live="polite">${S.deep ? "Looking ahead through chains of trades… this can take up to a minute." : goal === "franchise" ? "Building a plan for each year to find the best one…" : "Building a plan…"}</p>`;
   let R;
-  try { R = await cachedApi(`propose:${goal}`, `/api/plan/propose?goal=${goal}`); }
-  catch (e) { if (host.isConnected) host.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; return; }
-  if (!host.isConnected || (state.planGoal || "1") !== goal) return;  // the page or the goal changed while this loaded
+  try { R = await api("/api/plan/propose", { method: "POST", body }); }
+  catch (e) { if (host.isConnected && state.proposeTok === tok) host.innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; return; }
+  if (!host.isConnected || state.proposeTok !== tok) return;  // the page, goal or settings changed while this loaded
   const list = xs => xs.map(a => `${a.kind === "player" ? posBadge(a.pos) + " " : ""}${pName(a)} <span class="muted small">${fmt(a.value)}</span>`).join("<br>");
-  if (!R.trades.length) { host.innerHTML = `<p class="muted">No trades found that move you toward ${esc(R.label.toLowerCase())} and that partners would plausibly accept.</p>`; return; }
+  const preNote = pre ? `<p class="small plan-pinned">Built around the backup offer you picked for trade ${pre.refs.length}. <button class="small" id="propose-unpin">Start over</button></p>` : "";
+  const notes = (R.notes || []).map(esc);
+  const value = R.kind === "franchise", F = R.franchise_path;
+  const fy = R.year === "Now" ? "today's" : esc(R.year);
+  if (!R.trades.length) {
+    const tuned = S.keep.length || S.skip.length || S.sell.length || S.spend < 5;
+    host.innerHTML = preNote + (R.choices ? frChoicesHTML(R) : "") + `<p class="muted">No trades found that ${value ? `raise your ${fy} franchise score` : `move you toward ${esc(R.label.toLowerCase())}`} and that partners would plausibly accept${tuned ? " with these settings" : ""}.</p>` + (notes.length ? `<div class="warnbox"><ul class="notes">${notes.map(w => `<li>${w}</li>`).join("")}</ul></div>` : "");
+    wireFrChoices(host);
+    const un = host.querySelector("#propose-unpin");
+    if (un) un.onclick = () => { state.planPrefix = null; loadPropose(plan); };
+    return;
+  }
   const T = R.timeline, N = R.now, h = R.year_index;
   const target = R.year === "Now" ? "this season" : R.year;
   const warn = [];
-  if (h === 0 && N && N.playoff_pct[1] < 5) warn.push(`Even with these trades your playoff odds this season stay at ${Math.round(N.playoff_pct[1])}%: there isn't enough season left. A later goal fits better.`);
+  if (h === 0 && !value && N && N.playoff_pct[1] < 5) warn.push(`Even with these trades your playoff odds this season stay at ${Math.round(N.playoff_pct[1])}%: there isn't enough season left. A later goal fits better.`);
+  if (h === 0 && !value && R.trading_locked) warn.push("Trades are locked until the championship ends, so none of these can help this season.");
   if (T) {
-    const worse = T.years.map((y, i) => [y, T.rank[0][i], T.rank[1][i]]).filter(([, a, b], i) => i !== h && b - a >= 3);
-    if (worse.length) warn.push(`The cost: ${worse.map(([y, a, b]) => `${esc(y)} rank #${a} → #${b}`).join(", ")}.`);
+    // A value plan can cost lineup strength in any year (picks hold their value, players lose it with age); a lineup plan outside its year.
+    const worse = T.years.map((y, i) => [y, T.rank[0][i], T.rank[1][i], T.odds ? T.odds[0][i] : null, T.odds ? T.odds[1][i] : null])
+      .filter(([, a, b, o0, o1], i) => (value || i !== h) && (b - a >= (value ? 2 : 3) || (value && o0 != null && o0 - o1 >= 10)));
+    if (worse.length) warn.push(`The cost: ${worse.map(([y, a, b, o0, o1]) => `${esc(y)} rank #${a} → #${b}${value && o0 != null && o0 - o1 >= 10 ? ` (playoff odds ${oddsPct(o0)} → ${oddsPct(o1)})` : ""}`).join(", ")}.${value ? " A franchise score plan trades lineup points for value: picks keep their value until they're drafted, while players lose it as they age." : ""}`);
   }
-  warn.push(...(R.notes || []).map(esc), ...R.problems.map(esc));
-  host.innerHTML = `
+  warn.push(...notes, ...R.problems.map(esc));
+  const line = t => `~${t.acceptance}% they accept · market <span class="${signCls(t.market_pct)}">${pct(t.market_pct, 0)}</span> · ` + (value
+    ? `${fy} franchise ${t.goal_score[0]} → <b>${t.goal_score[1]}</b>${h ? ` · today ${t.franchise[0]} → ${t.franchise[1]}` : ""}`
+    : `${esc(target)} rank #${t.rank[0]} → <b>#${t.rank[1]}</b>${t.odds && t.odds[0] != null ? ` · ${hint("odds", HELP.planOdds)} ${oddsPct(t.odds[0])} → <b>${oddsPct(t.odds[1])}</b>` : ""}${t.franchise ? ` · franchise ${t.franchise[0]} → ${t.franchise[1]}` : ""}`);
+  const card = (t, i) => `<div class="sugg"><div class="row spread"><h3 style="margin:0">Trade ${i + 1} with <a href="#/team/${t.b_rid}">${esc(t.manager)}</a> ${windowBadge(t.window)}${t.forced ? ' <span class="badge">your pick</span>' : ""}</h3>
+      <span class="small">${line(t)}</span></div>
+    <div class="grid g2" style="margin-top:6px"><div><div class="muted small">You give</div>${list(t.give)}</div><div><div class="muted small">You get</div>${list(t.get)}</div></div>
+    ${t.why.length ? `<ul class="notes">${t.why.slice(0, 5).map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+    ${whenHTML(t.when)}
+    ${t.alts && t.alts.length ? `<details class="note-fold plan-alts"><summary>${hint(`Backup offers (${t.alts.length})`, HELP.planBackups)}</summary>
+      ${t.alts.map((a, j) => `<div class="plan-alt"><div class="row spread"><b>With <a href="#/team/${a.b_rid}">${esc(a.manager)}</a> ${windowBadge(a.window)}</b><button class="small" data-alt="${i}:${j}">Use this instead</button></div>
+        <div class="small">You give ${a.give.map(x => esc(x.name)).join(", ")}; you get ${a.get.map(x => esc(x.name)).join(", ")}</div>
+        <div class="muted small">${line(a)}${a.when ? ` · when: ${esc(a.when.label.toLowerCase())}` : ""}</div></div>`).join("")}</details>` : ""}</div>`;
+  const frRows = () => F ? `<tr><td>${hint("Franchise score", HELP.franchiseChange)}</td>${F.score[0].map((s, i) => `<td class="num">${s} → ${i === h && value ? `<b>${F.score[1][i]}</b>` : F.score[1][i]}</td>`).join("")}</tr>` +
+    (value ? `<tr><td>Franchise rank</td>${F.rank[0].map((r, i) => `<td class="num ${F.rank[1][i] < r ? "delta-pos" : F.rank[1][i] > r ? "delta-neg" : ""}">#${r} → ${i === h ? `<b>#${F.rank[1][i]}</b>` : `#${F.rank[1][i]}`}</td>`).join("")}</tr>` : "") : "";
+  host.innerHTML = `${preNote}
+    ${R.choices ? frChoicesHTML(R) : ""}
     <div class="tiles" style="margin:12px 0">
-      <div class="tile mine"><div class="k">${esc(R.year === "Now" ? "Rank this season" : `${R.year} rank`)}</div><div class="v">#${R.start.rank} → #${R.end.rank}</div>
-        <div class="d muted">${ppw(R.start.strength)} → ${ppw(R.end.strength)} ${hint("points a week", HELP.ppw)}</div></div>
-      ${franchiseTile(R.franchise)}
+      ${value ? `<div class="tile mine"><div class="k">${hint(h ? `${esc(R.year)} franchise score` : "Franchise score", HELP.planFranchiseGoal)}</div><div class="v">${R.start.score} → ${R.end.score}</div>
+          <div class="d muted">#${R.start.rank} → #${R.end.rank} of ${R.franchise.teams}${h ? ", projected" : ", today's values"}</div></div>`
+        : `<div class="tile mine"><div class="k">${esc(R.year === "Now" ? "Rank this season" : `${R.year} rank`)}</div><div class="v">#${R.start.rank} → #${R.end.rank}</div>
+          <div class="d muted">${ppw(R.start.strength)} → ${ppw(R.end.strength)} ${hint("points a week", HELP.ppw)}</div></div>`}
+      ${h && R.start.odds != null ? `<div class="tile"><div class="k">${hint(`${esc(R.year)} playoff odds`, HELP.planOdds)}</div><div class="v">${oddsPct(R.start.odds)} → ${oddsPct(R.end.odds)}</div>
+        <div class="d muted">top ${T ? T.playoff_teams : 6} of ${R.franchise.teams} make it</div></div>` : ""}
+      ${value && !h ? "" : franchiseTile(R.franchise)}
       ${R.total ? `<div class="tile"><div class="k">Market value</div><div class="v">${R.total.get - R.total.give >= 0 ? "+" : ""}${fmt(R.total.get - R.total.give)}</div><div class="d muted">${fmt(R.total.get)} in · ${fmt(R.total.give)} out</div></div>` : ""}
-      ${N && (h === 0 || N.playoff_pct[0] >= 1) ? `<div class="tile"><div class="k">Playoff odds this season</div><div class="v">${Math.round(N.playoff_pct[0])}% → ${Math.round(N.playoff_pct[1])}%</div><div class="d muted">title ${Math.round(N.title_pct[0])}% → ${Math.round(N.title_pct[1])}%</div></div>` : ""}
+      ${N && (h === 0 || N.playoff_pct[0] >= 1) && !value ? `<div class="tile"><div class="k">Playoff odds this season</div><div class="v">${Math.round(N.playoff_pct[0])}% → ${Math.round(N.playoff_pct[1])}%</div><div class="d muted">title ${Math.round(N.title_pct[0])}% → ${Math.round(N.title_pct[1])}%</div></div>` : ""}
     </div>
-    ${T ? `<div class="scroll"><table data-nosort><thead><tr><th>Projected rank</th>${T.years.map((y, i) => `<th class="num">${i === h ? `<b>${esc(y)}</b>` : esc(y)}</th>`).join("")}</tr></thead>
-      <tbody><tr><td>Now</td>${T.rank[0].map(r => `<td class="num">#${r}</td>`).join("")}</tr>
-      <tr><td>With this plan</td>${T.rank[1].map((r, i) => `<td class="num ${r < T.rank[0][i] ? "delta-pos" : r > T.rank[0][i] ? "delta-neg" : ""}">${i === h ? `<b>#${r}</b>` : `#${r}`}</td>`).join("")}</tr></tbody></table></div>
-      <p class="muted small">Ranks by projected lineup points a week (the rebuild timeline), top ${T.playoff_teams} make the playoffs.</p>` : ""}
+    ${T ? `<div class="scroll"><table data-nosort><thead><tr><th></th>${T.years.map((y, i) => `<th class="num">${i === h ? `<b>${esc(y)}</b>` : esc(y)}</th>`).join("")}</tr></thead>
+      <tbody>${value ? frRows() : ""}<tr><td>${value ? "Lineup rank now" : "Rank now"}</td>${T.rank[0].map(r => `<td class="num">#${r}</td>`).join("")}</tr>
+      <tr><td>With this plan</td>${T.rank[1].map((r, i) => `<td class="num ${r < T.rank[0][i] ? "delta-pos" : r > T.rank[0][i] ? "delta-neg" : ""}">${i === h && !value ? `<b>#${r}</b>` : `#${r}`}</td>`).join("")}</tr>
+      ${T.odds ? `<tr><td>${hint("Playoff odds", HELP.planOdds)}</td>${T.odds[0].map((o, i) => `<td class="num">${o == null ? "–" : `${oddsPct(o)} → ${i === h && !value ? `<b>${oddsPct(T.odds[1][i])}</b>` : oddsPct(T.odds[1][i])}`}</td>`).join("")}</tr>` : ""}
+      ${value ? "" : frRows()}</tbody></table></div>
+      <p class="muted small">${value ? "Franchise score: everything you own at projected values that year vs. the league average (100). " : ""}Ranks by projected lineup points a week (the rebuild timeline), top ${T.playoff_teams} make the playoffs.</p>` : ""}
     ${warn.length ? `<div class="warnbox"><ul class="notes">${warn.map(w => `<li>${w}</li>`).join("")}</ul></div>` : ""}
-    ${R.trades.map((t, i) => `<div class="sugg"><div class="row spread"><h3 style="margin:0">Trade ${i + 1} with <a href="#/team/${t.b_rid}">${esc(t.manager)}</a> ${windowBadge(t.window)}</h3>
-        <span class="small">~${t.acceptance}% they accept · market <span class="${signCls(t.market_pct)}">${pct(t.market_pct, 0)}</span> · ${esc(target)} rank #${t.rank[0]} → <b>#${t.rank[1]}</b>${t.franchise ? ` · franchise ${t.franchise[0]} → ${t.franchise[1]}` : ""}</span></div>
-      <div class="grid g2" style="margin-top:6px"><div><div class="muted small">You give</div>${list(t.give)}</div><div><div class="muted small">You get</div>${list(t.get)}</div></div>
-      ${t.why.length ? `<ul class="notes">${t.why.slice(0, 5).map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}</div>`).join("")}
+    ${scheduleHTML(R.schedule, R.trading_locked)}
+    ${R.trades.map(card).join("")}
     ${R.roster ? `<div class="sugg"><h3 style="margin:0">Your ${R.year === "Now" ? "lineup this season" : `${esc(R.year)} roster`} after these trades</h3>${rosterViewHTML(R.roster)}</div>` : ""}
     <div class="row" style="margin-top:10px"><button class="primary" id="propose-use">Use this plan</button><button id="propose-add">Add to my plan</button>
-      <span class="muted small">${plan.length ? `Use replaces your ${plan.length}-trade plan; Add puts these after it.` : "Then tweak it: reorder, edit or remove trades below."} Odds and values are projections; check each trade in Evaluate before you send it.</span></div>`;
-  const asPlan = R.refs.map(t => ({ b: t.b_rid, aGives: t.a_gives, bGives: t.b_gives }));
-  host.querySelector("#propose-use").onclick = () => {
-    if (plan.length && !confirm(`Replace your ${plan.length}-trade plan with these ${asPlan.length} trades?`)) return;
-    savePlan(asPlan); toast(`Plan set: ${asPlan.length} trades for ${R.label.toLowerCase()}`); route();
+      <span class="muted small">${plan.length ? `Use replaces your ${plan.length}-trade plan; Add puts these after it.` : "Then tweak it: reorder, edit or remove trades below."} Odds and values are projections; check each trade in Evaluate before you send it.</span></div>
+    <p class="muted small">Built in ${R.seconds} seconds${R.settings && R.settings.deep ? " with look ahead" : ""}.</p>`;
+  const entries = R.trades.map(t => planEntry(t.b_rid, t.give, t.get, { acc: t.acceptance, manager: t.manager }));
+  const used = R.resolved || R.goal;  // the franchise score's best year is saved as the year it picked
+  host.querySelector("#propose-use").onclick = async () => {
+    if (plan.length && !confirm(`Replace your ${plan.length}-trade plan with these ${entries.length} trades?`)) return;
+    await savePlan(entries, { fresh: true, goal: used });
+    state.planPrefix = null;
+    toast(`Plan set: ${entries.length} trades toward ${goalLabel(used)}`); route();
   };
-  host.querySelector("#propose-add").onclick = () => { savePlan([...plan, ...asPlan]); toast(`Added ${asPlan.length} trades to your plan`); route(); };
+  host.querySelector("#propose-add").onclick = async () => { await savePlan([...plan, ...entries]); toast(`Added ${entries.length} trades to your plan`); route(); };
+  wireFrChoices(host);
+  host.querySelectorAll("[data-alt]").forEach(b => b.onclick = () => {
+    const [i, j] = b.dataset.alt.split(":").map(Number), a = R.trades[i].alts[j];
+    if (R.resolved && state.planGoal !== R.resolved) {  // build the rest for the year this plan is for
+      state.planGoal = R.resolved;
+      const gh = $("#plan-goals");
+      if (gh) { gh.innerHTML = goalRowsHTML(state.planGoal); wirePlanGoals(plan); }
+    }
+    state.planPrefix = { goal: state.planGoal, refs: [...R.refs.slice(0, i), { b_rid: a.b_rid, a_gives: a.give.map(x => ({ kind: x.kind, id: x.id })), b_gives: a.get.map(x => ({ kind: x.kind, id: x.id })) }] };
+    loadPropose(plan);
+    $("#plan-propose").scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  const un = host.querySelector("#propose-unpin");
+  if (un) un.onclick = () => { state.planPrefix = null; loadPropose(plan); };
+}
+function wirePlanGoals(plan) {
+  $$("#plan-goals [data-goal]").forEach(b => b.onclick = () => {
+    state.planGoal = b.dataset.goal;
+    state.planPrefix = null;
+    const host = $("#plan-goals");
+    if (host) { host.innerHTML = goalRowsHTML(state.planGoal); wirePlanGoals(plan); }
+    loadPropose(plan);
+    if (state.planCompareOpen) loadCompare();
+  });
 }
 function wirePropose(plan) {
-  $$("[data-goal]").forEach(b => b.onclick = () => {
-    state.planGoal = b.dataset.goal;
-    $$("[data-goal]").forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", x === b); });
-    $("#plan-propose-body").innerHTML = '<p class="muted small">Building a plan…</p>';
-    loadPropose(plan);
-  });
+  wirePlanGoals(plan);
+  wirePlanSettings(plan);
   loadPropose(plan);
+  if (state.planCompareOpen) loadCompare();
+  else { const b = $("#compare-go"); if (b) b.onclick = () => { state.planCompareOpen = true; loadCompare(); }; }
+}
+
+// ---- every goal side by side
+function compareStubHTML() {
+  return `<h2>${hint("Which goal to aim for?", HELP.planCompare)}</h2>
+    <p class="muted small">A quick plan for every goal with your settings, side by side. The first time takes a little while: it builds a plan for each goal.</p>
+    <button id="compare-go">Compare the goals</button>`;
+}
+async function loadCompare() {
+  const host = $("#plan-compare");
+  if (!host) return;
+  const S = { ...planSettings(), deep: false }, cur = state.planGoal || "1";
+  const tok = state.compareTok = JSON.stringify([S, cur]);
+  const head = `<h2>${hint("Which goal to aim for?", HELP.planCompare)}</h2>`;
+  if (!host.querySelector("table")) host.innerHTML = `${head}<p class="muted small" aria-live="polite">Building a plan for each goal…</p>`;
+  let C;
+  try { C = await api("/api/plan/compare", { method: "POST", body: S }); }
+  catch (e) { if (host.isConnected && state.compareTok === tok) host.innerHTML = `${head}<div class="warnbox">${esc(e.message)}</div>`; return; }
+  if (!host.isConnected || state.compareTok !== tok) return;
+  const years = (C.rows.find(r => r.years.length > 1) || C.rows[0]).years;
+  host.innerHTML = `${head}
+    <div class="scroll"><table data-nosort class="plan-cmp"><thead><tr><th>Goal</th><th class="num">Trades</th>${years.map(y => `<th class="num">${esc(y)}</th>`).join("")}<th class="num">${hint("Playoff odds", HELP.planOdds)}</th><th class="num">Franchise</th><th></th></tr></thead>
+    <tbody>${C.rows.map(r => `<tr class="${r.goal === cur ? "me" : ""}"><td><b>${esc(goalName(r.goal))}</b>${r.kind === "franchise" && r.resolved ? `<div class="muted small">best year: ${esc(r.year === "Now" ? "now" : r.year)}</div>` : ""}</td><td class="num">${r.trades}</td>
+      ${years.map((_, i) => `<td class="num${i === r.year_index ? " cmp-target" : ""}">${r.rank[0][i] != null && r.rank[1][i] != null ? `#${r.rank[0][i]} → ${i === r.year_index ? `<b>#${r.rank[1][i]}</b>` : `#${r.rank[1][i]}`}` : "–"}</td>`).join("")}
+      <td class="num">${r.odds ? `${oddsPct(r.odds[0])} → <b>${oddsPct(r.odds[1])}</b><div class="muted small">${r.year === "Now" ? "this season" : esc(r.year)}</div>` : "–"}</td>
+      <td class="num">${r.franchise[0]} → ${r.franchise[1]}${r.kind === "franchise" && r.year !== "Now" && r.franchise_then ? `<div class="muted small">${esc(r.year)}: ${r.franchise_then[0]} → <b>${r.franchise_then[1]}</b></div>` : ""}</td>
+      <td>${r.goal === cur ? '<span class="muted small">showing</span>' : `<button class="small" data-cmp-goal="${r.goal}">Show</button>`}</td></tr>`).join("")}</tbody></table></div>
+    <p class="muted small">Projected lineup rank each year before → after the plan; highlighted: the goal's target year. Franchise: today's score before → after (and, for the franchise score goal, its year's). Quick plans (look ahead off) with your other settings.</p>`;
+  host.querySelectorAll("[data-cmp-goal]").forEach(b => b.onclick = () => {
+    const g = $(`[data-goal="${b.dataset.cmpGoal}"]`);
+    if (g) { g.click(); $("#plan-propose").scrollIntoView({ behavior: "smooth", block: "start" }); }
+  });
 }
 
 // ---------------------------------------------------------------- offer log

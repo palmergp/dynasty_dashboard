@@ -930,6 +930,51 @@ ul.deal-list { list-style: none; margin: 0; padding: 0; }
 .ra-picks li { margin: 6px 0; overflow-wrap: anywhere; }
 .ra details.note-fold { margin-top: 6px; }
 #plan-roster > .row { gap: 8px 12px; flex-wrap: wrap; }
+.ra-lineup td.ra-backup { white-space: nowrap; color: var(--text-2); }
+.ra-bk-inline { display: none; color: var(--text-2); }
+@media (max-width: 640px) {
+  .ra-lineup .ra-backup { display: none; }
+  .ra-bk-inline { display: block; }
+}
+
+/* ---- plan settings, backup offers, goals compared, progress */
+.ps { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: flex-end; margin: 12px 0 4px; }
+.ps-deep { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; font-size: 13.5px; font-weight: 600; cursor: pointer; }
+.ps-deep input { width: 18px; height: 18px; accent-color: var(--accent); margin: 0; }
+.ps-warn { background: var(--warn-soft); color: var(--warn); border-radius: 9px; padding: 7px 12px; margin: 6px 0; }
+.ps-warn[hidden] { display: none; }
+#ps-more { margin: 6px 0; }
+#ps-more h3 { margin: 12px 0 6px; font-size: 14px; }
+#ps-more .row { gap: 6px; flex-wrap: wrap; }
+.ps-list { max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; }
+.ps-list table { margin: 0; }
+.ps-apply { gap: 8px 12px; flex-wrap: wrap; margin: 8px 0; }
+.ps-apply[hidden] { display: none; }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 999px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; padding: 3px 11px; font-size: 12px; font-weight: 600; min-height: 30px; background: transparent; color: var(--text-2); }
+.seg button + button { border-left: 1px solid var(--border-strong); }
+.seg button.on { background: var(--accent); color: var(--accent-ink); }
+.seg button[data-ks="sell"].on { background: var(--warn); color: var(--panel); }
+.seg button[data-ks=""].on { background: var(--bg-2); color: var(--text); }
+button.small { padding: 4px 10px; font-size: 12.5px; }
+.plan-alts { margin-top: 8px; }
+.plan-alt { border-top: 1px solid var(--border); padding: 8px 0 4px; }
+.plan-alt .row { gap: 6px 12px; flex-wrap: wrap; }
+.plan-pinned { background: var(--accent-soft); border-radius: 9px; padding: 6px 12px; margin: 10px 0 0; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.plan-cmp td.cmp-target { background: var(--accent-soft); }
+.plan-cmp tr.me td.cmp-target { background: color-mix(in srgb, var(--accent) 24%, var(--panel)); }
+.plan-notice { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+.plan-fr-years { margin-top: 8px; gap: 6px; align-items: center; }
+.plan-best { margin: 12px 0 4px; }
+.plan-best p { margin: 0 0 6px; }
+.plan-when { margin-top: 8px; }
+.plan-when .notes { margin-top: 4px; }
+.plan-sched { margin: 8px 0 4px; line-height: 1.9; }
+.badge.when { background: var(--accent-soft); color: var(--accent-strong); border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+.badge.when-now { background: var(--good-soft); color: var(--good); border-color: color-mix(in srgb, var(--good) 30%, transparent); }
+.badge.when-late { background: var(--warn-soft); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+.plan-notice .row, .warnbox .row { gap: 8px 12px; flex-wrap: wrap; }
+.plan-done li::marker { content: "✓  "; color: var(--good); }
 
 /* ---- back to top */
 .to-top { position: fixed; right: 20px; bottom: 24px; z-index: 35; width: 44px; height: 44px; padding: 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;

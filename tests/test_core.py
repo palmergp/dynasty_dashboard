@@ -333,8 +333,11 @@ def test_points_model_fit_recovers_age_and_rookie_effects(monkeypatch):
             true = 18 * (1 - math.exp(-v / 2500)) * math.exp(0.07 * (age - 26)) * (0.5 if rookie else 1.0)
             ppw[pid] = max(0.0, true * rng.uniform(0.8, 1.2))
     lg = SimpleNamespace(season=2026, players_db=db, values=SimpleNamespace(player_value=value, redraft=redraft))
-    monkeypatch.setattr(production, "_results", lambda lg: (2026, ppw, 10))
+    gp = {pid: 8 for pid in ppw}  # everyone played 8 of 10 weeks
+    monkeypatch.setattr(production, "_results", lambda lg: (2026, ppw, 10, gp))
     M = production.fit(lg)
+    assert M["avail"] == {"QB": 0.8, "RB": 0.8, "WR": 0.8, "TE": 0.8}
+    assert all(M["repl"][p][1] >= 0 for p in production.POS)
     for pos in production.POS:
         c = M["curve"][pos]
         assert all(b >= a - 1e-9 for a, b in zip(c, c[1:]))  # never lower for a higher value
@@ -344,6 +347,228 @@ def test_points_model_fit_recovers_age_and_rookie_effects(monkeypatch):
     assert production.points(M, "QB", 300, 26, 3) < 3 < M["qb_line"] < production.points(M, "QB", 9000, 33, 8)
     # Older (to 34) scores more for the same value; a rookie less.
     assert production.points(M, "WR", 3000, 31, 8) > production.points(M, "WR", 3000, 26, 4) > production.points(M, "WR", 3000, 26, 0)
+
+
+def _depth_league(**kw):
+    """A points league whose starters miss weeks (QB 10%, others 20%), with a waiver wire."""
+    lg = _points_league(**kw)
+    lg._points_model.update(avail={"QB": 0.9, "RB": 0.8, "WR": 0.8, "TE": 0.8},
+                            repl={"QB": [1.0, 1.0], "RB": [3.0, 3.0], "WR": [4.0, 4.0], "TE": [2.0, 2.0]})
+    return lg
+
+
+def test_bench_depth_covers_missed_weeks():
+    from app import future
+    lg = _depth_league()
+    qb, qb2 = _pl("1", "QB", 8000), _pl("2", "QB", 6000)                    # 20 and 15 points a week
+    rb, wr, te, wr2 = _pl("3", "RB", 4000), _pl("4", "WR", 3600), _pl("5", "TE", 2000), _pl("6", "WR", 2400)
+    qb3, qb4 = _pl("7", "QB", 4000), _pl("8", "QB", 3000)                  # bench
+    pts = lambda xs: future.lineup_points(lg, xs, 1)
+    base = [qb, qb2, rb, wr, te, wr2]
+    starters = sum(future.points_path(lg, a)[1] for a in base)
+    # No bench: each missed week is a waiver pickup (QB 1.0; superflex/flex take the best fit, a WR at 4.0).
+    wire = 0.1 * 1.0 + 0.1 * 4.0 + 0.2 * 3.0 + 0.2 * 4.0 + 0.2 * 2.0 + 0.2 * 4.0
+    assert abs(pts(base) - (starters + wire)) < 1e-6
+    # A third QB backs up both QB slots (and beats the wire everywhere he fits); a fourth adds nothing.
+    with3, p3 = pts(base + [qb3]), future.points_path(lg, qb3)[1]
+    assert abs(with3 - pts(base) - (0.1 * (p3 - 1.0) + 0.1 * (p3 - 4.0))) < 1e-6
+    assert abs(pts(base + [qb3, qb4]) - with3) < 1e-9
+    # A slot nobody on the roster can play gets the waiver wire's best fit.
+    no_te = [qb, qb2, rb, wr, wr2]
+    total, picked = future.fill(lg, future.candidates(lg, no_te, 1), detail=True, y=1)
+    assert "TE" not in {s for s, _ in picked} and total > sum(c[0] for _, c in picked) + 2.0 - 1e-9
+    bonus, cover = future.depth_view(lg, future.candidates(lg, base + [qb3], 1), 1)
+    assert cover[("player", "1")][0][3] is qb3 and abs(cover[("player", "1")][2] - 0.1) < 1e-9
+    assert cover[("player", "5")][0] is None  # nobody on the bench plays TE: the wire covers him
+    # A player worse than the wire never plays: his slot is a waiver pickup, in the lineup and in the roster view.
+    scrub_te = _pl("9", "TE", 300)
+    assert abs(pts(no_te + [scrub_te]) - pts(no_te)) < 1e-9
+    V = future.roster_view(_depth_league(teams={1: {}}), no_te + [scrub_te], no_te + [scrub_te], 1)
+    te_slot = next(s for s in V["slots"] if s["slot"] == "TE")
+    assert te_slot["after"] == {"kind": "wire", "id": "TE", "name": "Waiver pickup", "pts": 2.0}
+    assert next(s for s in V["slots"] if s["slot"] == "QB")["after"]["backup"]["name"] is None  # QB's backup: the wire
+
+
+def test_playoff_odds_follow_strength_and_repeat_exactly():
+    from app import future
+    team = lambda *vals: [_pl(f"{v}-{i}", pos, v) for i, (pos, v) in enumerate(vals)]
+    strong = team(("QB", 9000), ("QB", 8000), ("RB", 7000), ("WR", 7000), ("TE", 5000), ("WR", 6000))
+    mid1 = team(("QB", 6000), ("QB", 5000), ("RB", 4000), ("WR", 4000), ("TE", 3000), ("WR", 3500))
+    mid2 = team(("QB", 6100), ("QB", 4900), ("RB", 4100), ("WR", 3900), ("TE", 3100), ("WR", 3400))
+    weak = team(("QB", 2000), ("QB", 1000), ("RB", 1500), ("WR", 1500), ("TE", 800), ("WR", 900))
+    teams = {1: strong, 2: mid1, 3: mid2, 4: weak}
+    lg = _depth_league(teams={r: {"players": xs, "picks": []} for r, xs in teams.items()}, info={"settings": {"playoff_teams": 2}})
+    odds = future.playoff_odds(lg, teams, 2)
+    assert odds[1] >= 90 and odds[4] <= 5 and abs(sum(odds.values()) - 200) < 0.5  # two spots
+    assert future.playoff_odds(lg, teams, 2) == odds  # the same draws every time
+    # A starter traded between the two close teams moves their odds, through the trade alone.
+    star = mid1[0]
+    after = {**teams, 2: [a for a in mid1 if a is not star], 3: mid2 + [star]}
+    moved = future.playoff_odds(lg, after, 2)
+    assert moved[3] > odds[3] and moved[2] < odds[2] and abs(moved[1] - odds[1]) <= 2
+
+
+def test_goal_plan_settings_backups_and_selling_first():
+    from app import goalplan
+    O = goalplan.options({"keep": ["player:1", "player:2"], "sell": ["player:2", "player:3"], "skip": ["4", 5, "x"],
+                          "max_trades": 99, "spend": -3, "deep": 1, "prefix": [{"b_rid": "2", "a_gives": [{"kind": "player", "id": 9}], "b_gives": []}]})
+    assert O["keep"] == ["player:1", "player:2"] and O["sell"] == ["player:3"]  # keep wins over sell
+    assert O["skip"] == [4, 5] and O["max_trades"] == goalplan.TRADE_LIMIT and O["spend"] == 0 and O["deep"] is True
+    assert O["prefix"] == [{"b_rid": 2, "a_gives": [{"kind": "player", "id": "9"}], "b_gives": []}]
+    assert goalplan.options({}) == goalplan.options(None) and goalplan.options({})["max_trades"] == goalplan.MAX_TRADES
+    # Backup offers: other managers first, then the same one for something else; nothing far worse.
+    a = lambda i: {"kind": "player", "id": str(i)}
+    c = lambda rid, score, *get: {"rid": rid, "score": score, "get": [a(g) for g in get], "give": [a(0)]}
+    best = c(1, 10, 1)
+    cands = [best, c(1, 9, 1, 2), c(2, 8, 3), c(2, 7, 4), c(4, 6, 6), c(3, 3, 5)]  # best first, as a search returns them
+    # Managers 2 and 4 first (one each), then manager 1 for something else; 3 is too far behind.
+    assert [(x["rid"], x["score"]) for x in goalplan._alts(cands, best)] == [(1, 9), (2, 8), (4, 6)]
+    # While something marked to sell is still yours, only trades that move it.
+    X = type("X", (), {"sell": {("player", "0")}, "rid_me": 8})()
+    st = goalplan._State({("player", "0"): 8})
+    moving, other = {"give": [a(0)]}, {"give": [a(5)]}
+    assert goalplan._prefer_sell(X, st, [other, moving]) == [moving]
+    st2 = goalplan._State({("player", "0"): 3})  # already traded away
+    assert goalplan._prefer_sell(X, st2, [other, moving]) == [other, moving]
+    # The plan state: what's given, got (and from whom), trades per partner.
+    kid = goalplan._State({("player", "0"): 8, ("player", "6"): 4}).child(
+        {"rid": 4, "give": [a(0)], "get": [a(6)], "sig": (4, frozenset(), frozenset()), "score": 2.5}, 8)
+    assert kid.own == {("player", "0"): 4, ("player", "6"): 8} and kid.given == {("player", "0")}
+    assert kid.got == {("player", "6"): 4} and kid.per == {4: 1} and kid.value == 2.5
+
+
+def test_goal_ignores_players_you_want_to_sell():
+    from app import goalplan
+    lg = _points_league()
+    qb, wr = _pl("1", "QB", 8000), _pl("2", "WR", 4000)
+    G = goalplan._Goal(lg, 1, sell={("player", "2")})
+    G.set_scale([qb, wr])
+    assert G.lineup([qb, wr]) > G.lineup([qb, wr], goal=True) == G.lineup([qb])  # his points don't count toward the goal
+    assert G.lam > 0 and abs(G.score([qb, wr]) - G.score([qb]) - G.lam * 4000) < 1e-9  # only his value does
+
+
+def test_franchise_score_goal_values_and_its_best_year():
+    from app import goalplan
+    lg = _points_league()
+    qb, backup = _pl("1", "QB", 8000), _pl("2", "QB", 500)  # 20 and 1.25 points a week vs. a line of 9
+    wr = _pl("3", "WR", 4000)
+    pick = {"kind": "pick", "id": "2029-1-1", "name": "2029 1st", "pos": "PICK", "season": 2029, "round": 1, "value": 3000}
+    now = goalplan._FranchiseGoal(lg, 0, sell={("player", "3")})
+    assert now.kind == "franchise" and now.then(wr) == 4000 and now.val(wr) == 0  # you asked to sell him: he doesn't count
+    assert now.score([qb, wr, pick]) == 8000 + 3000 and now.strength([qb, wr, pick]) == 15000
+    later = goalplan._FranchiseGoal(lg, 2)
+    assert later.then(pick) == 3000 and later.then(wr) < 4000  # a pick keeps its value until its draft; players fade
+    assert later.qb_count([qb, backup, wr]) == 1  # a backup QB isn't a starter
+    assert goalplan.goal_spec("franchise") == ("franchise", None) and goalplan.goal_spec("franchise-2") == ("franchise", 2)
+    assert goalplan.goal_spec("now") == ("lineup", 0) and goalplan.goal_spec(None) == ("any", None)
+    assert set(goalplan.COMPARE) <= set(goalplan.GOALS)
+    # Best year: the earliest that gets three quarters of the biggest gain.
+    assert goalplan.best_year([2.4, 4.5, 9.2, 15.9]) == 3
+    assert goalplan.best_year([2.0, 9.0, 10.0, 10.5]) == 1
+    assert goalplan.best_year([-1.0, -2.0, -0.5, -3.0]) == 2  # nothing gains: the least bad
+
+
+def _timing_league(monkeypatch, **kw):
+    """A league on the 2026 calendar: season starts Sep 9, deadline week 12 (Nov 25-Dec 1), the
+    championship ends Jan 5, the rookie draft was on Jul 4. No network."""
+    import datetime as dt
+    from types import SimpleNamespace
+    monkeypatch.setattr(sleeper, "nfl_state", lambda *a, **k: {"season": "2026", "season_start_date": "2026-09-09"})
+    monkeypatch.setattr(sleeper, "cached_drafts", lambda *a, **k: [{"start_time": dt.datetime(2026, 7, 4).timestamp() * 1000, "settings": {"rounds": 3}}])
+    lg = SimpleNamespace(season=2026, info={"settings": {"trade_deadline": 12, "playoff_week_start": 15, "playoff_teams": 6, "draft_rounds": 3}},
+                         cfg={"league_id": "L", "consolidation_exponent": 1.35}, seasonal={"groups": []}, sim=None, **kw)
+    # Next year's picks by month (early 1sts gain about 17% from November to April).
+    lg._timing_memo = {"tracks": ({(1, "early"): {11: 1.0, 12: 1.04, 1: 1.1, 2: None, 3: 1.16, 4: 1.17, 6: 0.9, 7: 0.9, 8: 0.9, 9: 0.94, 10: 0.94}}, 2027)}
+    return lg
+
+
+def _aging(pid, pos, value, year_later, age=26.0):
+    """A player whose age curve says he's worth year_later a year from now."""
+    return {**_pl(pid, pos, value, age=age), "age_outlook": {"path": [{"value": year_later, "typical": year_later}]}}
+
+
+def test_timing_windows_and_when_trades_are_locked(monkeypatch):
+    import datetime as dt
+    from app import timing
+    lg = _timing_league(monkeypatch)
+    cal = timing.calendar(lg, dt.date(2026, 11, 24))
+    S = cal["seasons"][2026]
+    assert S["deadline"] == [dt.date(2026, 11, 25), dt.date(2026, 12, 1)] and S["champ"] == dt.date(2027, 1, 5)
+    assert timing.rookie_draft(cal, 2027) == dt.date(2027, 7, 4)
+    W = timing.windows(lg, cal=cal)
+    assert [w["type"] for w in W] == ["now", "offseason", "predraft", "summer", "deadline"]
+    assert W[0]["when"] == "the deadline is this week" and W[-1]["label"] == "Next season"
+    # Between the deadline and the end of the championship nothing can happen now.
+    locked = timing.windows(lg, dt.date(2026, 12, 10))
+    assert timing.locked(timing.calendar(lg, dt.date(2026, 12, 10)), dt.date(2026, 12, 10)) and locked[0]["type"] == "offseason"
+    # Early in the season, the deadline is its own window (contenders pay most then).
+    early = timing.windows(lg, dt.date(2026, 9, 20))
+    assert [w["type"] for w in early][:2] == ["now", "deadline"] and early[1]["label"] == "Before the deadline"
+
+
+def test_timing_waits_for_a_better_price_within_the_goals_limits(monkeypatch):
+    import datetime as dt
+    from app import timing
+    lg = _timing_league(monkeypatch)
+    today = dt.date(2026, 11, 24)
+    pick = {"kind": "pick", "id": "2027-1-1", "name": "2027 1st", "pos": "PICK", "season": 2027, "round": 1, "tier": "early", "value": 6000}
+    steady = _aging("1", "WR", 6000, 6000)            # holds his value
+    old_rb = _aging("2", "RB", 4000, 3000, age=28.0)  # loses a quarter of it in a year
+    young = _aging("3", "WR", 4000, 4400, age=22.0)   # gains 10%
+    sell_pick = {"give": [pick], "get": [steady], "rid": 2}
+    T = timing.schedule(lg, [sell_pick], ("franchise", 2), today)["trades"][0]
+    assert T["type"] == "predraft" and T["gain"] >= 15  # the pick peaks before the draft
+    assert any("Waiting should get you about" in n for n in T["notes"]) and any("rookie draft" in n for n in T["notes"])
+    assert next(o for o in T["options"] if o["type"] == "summer")["ok"] is False  # it's a player by then
+    # Selling a fading veteran for a rising young player: now, and waiting would cost.
+    T2 = timing.schedule(lg, [{"give": [old_rb], "get": [young], "rid": 2}], ("franchise", 2), today)["trades"][0]
+    assert T2["type"] == "now" and T2["notes"][0].startswith("Don't wait")
+    # Win now: before the deadline or not at all, even though April pays more.
+    T3 = timing.schedule(lg, [sell_pick], ("lineup", 0), today)["trades"][0]
+    assert T3["type"] == "now" and any("to help this season" in n for n in T3["notes"])
+    # A trade that sends on what an earlier one brings in comes after it.
+    S = timing.schedule(lg, [sell_pick, {"give": [steady], "get": [young], "rid": 3}], ("franchise", 2), today)
+    assert S["trades"][1]["after"] == [1] and S["trades"][1]["type"] == "predraft"  # as soon as it can: the young WR only gets dearer
+    assert [(g["type"], g["trades"]) for g in S["schedule"]] == [("predraft", [1, 2])]
+    # After the deadline a win-now trade can't happen at all.
+    T4 = timing.schedule(lg, [sell_pick], ("lineup", 0), dt.date(2026, 12, 10))["trades"][0]
+    assert T4["type"] is None and any("locked" in n for n in T4["notes"])
+
+
+def test_saved_plan_tracks_done_and_stale_trades():
+    from types import SimpleNamespace
+    from app import plan
+    P = lambda pid: {"kind": "player", "id": pid, "name": pid.upper()}
+    teams = {1: {"roster_id": 1, "manager": "me", "players": [P("a"), P("e")], "picks": []},
+             2: {"roster_id": 2, "manager": "Bo", "players": [P("b"), P("c")], "picks": []},
+             3: {"roster_id": 3, "manager": "Cy", "players": [P("d"), P("x")], "picks": []}}
+    lg = SimpleNamespace(teams=teams, me=teams[1])
+    ref = lambda *ids: [{"kind": "player", "id": i} for i in ids]
+    trades = [{"b_rid": 3, "a_gives": ref("y"), "b_gives": ref("x"), "status": "todo", "names": {"player:y": "Yan"}},  # y left; x is still theirs
+              {"b_rid": 2, "a_gives": ref("e"), "b_gives": ref("b"), "status": "todo"},   # still to do
+              {"b_rid": 3, "a_gives": ref("b"), "b_gives": ref("d"), "status": "todo"},   # sends on b, which trade 2 brings in
+              {"b_rid": 2, "a_gives": ref("c"), "b_gives": ref("a"), "status": "todo"},   # c is theirs, a is mine: it happened
+              {"b_rid": 2, "a_gives": ref("e"), "b_gives": ref("c"), "status": "declined"}]
+    out, changed = plan.track(lg, trades)
+    assert changed and out[3]["status"] == "done" and out[3]["at"]
+    assert out[0]["stale"] == ["Yan is no longer on a roster."]
+    assert "stale" not in out[1] and "stale" not in out[2]  # a chain isn't stale
+    assert out[4] == trades[4]
+    # Once e has gone elsewhere, trade 2 is stale, and so is the chain that needed it.
+    teams[1]["players"] = [P("a")]
+    teams[3]["players"].append(P("e"))
+    out, _ = plan.track(lg, trades)
+    assert out[1]["stale"] == ["E is on Cy's roster."] and out[2]["stale"] == ["B is on Bo's roster."]
+
+
+def test_store_keeps_the_plan_and_its_settings(tmp_path, monkeypatch):
+    from app import store
+    monkeypatch.setattr(store, "DATA_DIR", tmp_path)
+    store.set_section("L1", "plan", {"trades": [{"b_rid": 2, "a_gives": [], "b_gives": [], "status": "todo"}], "goal": "2"})
+    store.set_section("L1", "plan_settings", {"keep": ["player:1"], "deep": True})
+    data = store.load("L1")
+    assert data["plan"]["goal"] == "2" and len(data["plan"]["trades"]) == 1 and data["plan_settings"]["deep"] is True
+    assert store.load("L2")["plan"] == {} and store.load("L2")["plan_settings"] == {}  # leagues don't mix
 
 
 def test_franchise_score_and_rank_move_with_a_trade():

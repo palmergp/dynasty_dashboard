@@ -24,6 +24,12 @@ week, with curves fit on this season's results in this league's scoring:
 This season itself uses FantasyCalc's redraft values (this season's production, injuries
 included) through their own curve. With fewer than MIN_WEEKS weeks played, last season's
 results stand in; with no results at all, rough built-in curves do.
+
+Two more numbers per position, for bench depth (future.fill):
+- avail: the share of weeks the position's top players (by redraft value: QB 24, RB 36,
+  WR 48, TE 16 per 12 teams) actually played, byes and injuries included. A starter's
+  projection already counts his missed weeks as 0; in those weeks a bench player starts.
+- repl: the waiver wire, what the second-best unrostered player there projects to score.
 """
 from __future__ import annotations
 
@@ -43,6 +49,9 @@ BETAS = [i / 200 for i in range(-10, 41)]   # -0.05 .. 0.20 per year
 ROOKIE_PRIOR = {"QB": 0.5, "RB": 0.85, "WR": 0.8, "TE": 0.6}
 ROOKIE_PRIOR_W = 20.0          # in predicted points per week: a few rookie starters' worth
 QB_LINE_RANK = 30              # "starting-caliber QB": projects at least like the 30th-best QB today
+AVAIL_TOP = {"QB": 24, "RB": 36, "WR": 48, "TE": 16}  # per 12 teams: the players whose weeks played set availability
+DEFAULT_AVAIL = {"QB": 0.88, "RB": 0.78, "WR": 0.82, "TE": 0.82}
+REPL_RANK = 2                  # the waiver wire: the 2nd-best unrostered player at the position
 # Rough curves (value -> points per week, prime age) for when no results can be loaded.
 DEFAULT = {
     "QB": [(0, 0), (500, 1.5), (1000, 4), (2000, 9), (4000, 15), (7000, 19), (10000, 23)],
@@ -118,8 +127,9 @@ def _default_curve(pos: str) -> list[float]:
     return out
 
 
-def _results(lg) -> tuple[int | None, dict, int]:
-    """(season, pid -> points per week, weeks) from the latest season with MIN_WEEKS played."""
+def _results(lg) -> tuple[int | None, dict, int, dict]:
+    """(season, pid -> points per week, weeks, pid -> games played) from the latest season with
+    MIN_WEEKS played."""
     for season in (lg.season, lg.season - 1):
         try:
             weeks = len(opportunity.weeks_done(season))
@@ -128,13 +138,13 @@ def _results(lg) -> tuple[int | None, dict, int]:
             rows = playerstats.seasons(lg, season)
         except Exception:  # stats feed down: try the season before, then the built-in curves
             continue
-        return season, {pid: r["pts"] / weeks for pid, r in rows.items()}, weeks
-    return None, {}, 0
+        return season, {pid: r["pts"] / weeks for pid, r in rows.items()}, weeks, {pid: r.get("gp") or 0 for pid, r in rows.items()}
+    return None, {}, 0, {}
 
 
 def fit(lg) -> dict:
     """The fitted model: curves, age slopes, rookie rates and the starting-QB line."""
-    season, ppw, weeks = _results(lg)
+    season, ppw, weeks, gp = _results(lg)
     back = 0 if season is None or season == lg.season else lg.season - season  # last season's results: ages then
     db, vals = lg.players_db, lg.values
     M = {"season": season, "weeks": weeks, "curve": {}, "rcurve": {}, "beta": {}, "rookie": {}, "n": {}}
@@ -179,7 +189,40 @@ def fit(lg) -> dict:
             qbs_now.append(now(M, "QB", vals.redraft.get(pid, 0.0)))
     line = lambda xs: sorted(xs, reverse=True)[min(QB_LINE_RANK, len(xs)) - 1] if xs else 6.0
     M["qb_line"], M["qb_line_now"] = line(qbs), line(qbs_now)
+    M["avail"], M["repl"] = _availability(lg, gp, weeks if season is not None else 0), _waiver_level(lg, M)
     return M
+
+
+def _availability(lg, gp: dict, weeks: int) -> dict:
+    """Share of weeks the top players at each position played (byes and injuries included)."""
+    db, vals = lg.players_db, lg.values
+    scale = max(len(getattr(lg, "teams", {}) or {}), 1) / 12
+    out = {}
+    for pos in POS:
+        top = sorted((r, pid) for pid, r in vals.redraft.items() if (db.get(pid) or {}).get("position") == pos and r > 0)[::-1]
+        k = max(4, round(AVAIL_TOP[pos] * scale))
+        share = [min(1.0, gp.get(pid, 0) / weeks) for _, pid in top[:k]] if weeks else []
+        out[pos] = round(sum(share) / len(share), 3) if len(share) >= 4 else DEFAULT_AVAIL[pos]
+    return out
+
+
+def _waiver_level(lg, M: dict) -> dict:
+    """pos -> [this season, later seasons]: what the REPL_RANK-th best unrostered player
+    projects to score per week."""
+    db, vals = lg.players_db, lg.values
+    rostered = {a["id"] for t in (getattr(lg, "teams", {}) or {}).values() for a in t["players"]}
+    out = {}
+    for pos in POS:
+        now_, later = [], []
+        for pid, v in vals.player_value.items():
+            p = db.get(pid) or {}
+            if p.get("position") != pos or pid in rostered:
+                continue
+            now_.append(now(M, pos, vals.redraft.get(pid, 0.0)))
+            later.append(points(M, pos, v, _age(p), p.get("years_exp")))
+        pick = lambda xs: round(sorted(xs, reverse=True)[REPL_RANK - 1], 2) if len(xs) >= REPL_RANK else 0.0
+        out[pos] = [pick(now_), pick(later)]
+    return out
 
 
 def _age_mult(beta: float, age: float | None) -> float:

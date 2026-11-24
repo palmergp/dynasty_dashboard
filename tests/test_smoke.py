@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -38,13 +39,13 @@ ROUTES = {
 }
 # Cards that load after the page renders: route -> text that appears once they've loaded.
 LATE = {"#/": ('class="todo-check',), "#/deadline": ("By position and age", "Vs. similar players"), "#/trade": ("How they trade",), "#/settings": (" OK</span>",), "#/future": ("Rank after",),
-        "#/plan": ("after these trades", "Draft targets"),
+        "#/plan": ("after these trades", "Draft targets", "Which goal to aim for?", "Keep, sell and skip", 'class="plan-when'),
         "#/prices": ("Avg. result on KTC",), "#/buylow": ("Vs. similar players",)}
 API = ["overview", "players", "picks", "suggestions", "drafts", "rankings", "waivers", "pickups", "breakouts",
        "backtest", "season", "draft-prep", "trade-review", "records", "trades", "feed", "status", "team/1",
        "deadline", "buylow", "future", "pick-timing", "league-prices", "phone",
        "target", "calculators", "checks", "recap", "roster-room", "rookie-hits", "seasonal", "calendar", "health", "lineup", "secondhalf",
-       "track-record", "draftday", "draftday?replay=1", "offseason", "matchup", "scout?b=1", "rookie-classes", "wrapped", "plan/propose?goal=2", "offers", "offers/assets", "todo", "leagues", "leagues/lookup?league_id=1327705946058686464"]
+       "track-record", "draftday", "draftday?replay=1", "offseason", "matchup", "scout?b=1", "rookie-classes", "wrapped", "plan/propose?goal=2", "plan/saved", "offers", "offers/assets", "todo", "leagues", "leagues/lookup?league_id=1327705946058686464"]
 
 
 def _browser() -> str | None:
@@ -200,6 +201,90 @@ def test_plan_propose_is_realistic(server, goal):
     assert all(len(t["franchise"]) == 2 for t in out["trades"])
     assert out["roster"]["year"] == out["year"] and isinstance(out["notes"], list)
     assert all(p["target"] in (None, "QB", "RB", "WR", "TE") for p in out["roster"]["picks"])
+    # Playoff odds in the target year, before and after, and for each trade; backup offers; bench depth.
+    assert 0 <= out["start"]["odds"] <= 100 and 0 <= out["end"]["odds"] <= 100
+    assert all(len(t["odds"]) == 2 and isinstance(t["alts"], list) for t in out["trades"])
+    assert all(a["b_rid"] != t["b_rid"] or a["get"] != t["get"] for t in out["trades"] for a in t["alts"])
+    assert len(out["roster"]["depth"]) == 2
+    assert out["timeline"] is None or len(out["timeline"]["odds"]) == 2
+
+
+def _post(server, path, body, method="POST"):
+    req = urllib.request.Request(f"{server}{path}", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method=method)
+    with urllib.request.urlopen(req, timeout=900) as r:
+        return json.loads(r.read())
+
+
+def test_plan_settings_backups_and_compare(server):
+    """Keep, skip, fewer trades and a smaller franchise budget are respected; a backup offer can
+    be pinned as the first trade; every goal can be compared."""
+    with urllib.request.urlopen(f"{server}/api/plan/propose?goal=3", timeout=900) as r:
+        base = json.loads(r.read())
+    if not base["trades"]:
+        pytest.skip("no trades proposed with this data")
+    keep = [f"{a['kind']}:{a['id']}" for a in base["trades"][0]["give"]][:1]
+    skip = [base["trades"][0]["b_rid"]]
+    out = _post(server, "/api/plan/propose", {"goal": "3", "keep": keep, "skip": skip, "max_trades": 2, "spend": 2})
+    gave = {f"{a['kind']}:{a['id']}" for t in out["trades"] for a in t["give"]}
+    assert len(out["trades"]) <= 2 and not gave & set(keep) and all(t["b_rid"] not in skip for t in out["trades"])
+    assert out["franchise"]["score"][1] >= out["franchise"]["score"][0] - 2 - 1
+    assert out["settings"]["max_trades"] == 2 and out["settings"]["keep"] == keep
+    alt = next((a for t in base["trades"][:1] for a in t["alts"]), None)
+    if alt:
+        ref = {"b_rid": alt["b_rid"], "a_gives": [{"kind": x["kind"], "id": x["id"]} for x in alt["give"]],
+               "b_gives": [{"kind": x["kind"], "id": x["id"]} for x in alt["get"]]}
+        pinned = _post(server, "/api/plan/propose", {"goal": "3", "prefix": [ref]})
+        assert pinned["trades"][0]["forced"] and pinned["trades"][0]["b_rid"] == alt["b_rid"]
+        assert sorted(x["id"] for x in pinned["trades"][0]["get"]) == sorted(x["id"] for x in alt["get"])
+    C = _post(server, "/api/plan/compare", {})
+    assert [r["goal"] for r in C["rows"]] == ["now", "1", "2", "3", "franchise"] and all(len(r["franchise"]) == 2 for r in C["rows"])
+    assert C["rows"][-1]["resolved"].startswith("franchise-") and C["rows"][-1]["odds"] is None
+
+
+def test_franchise_score_goal_and_timing(server):
+    """The franchise score goal: a plan for each year and the best one picked, or a year you pick;
+    every trade says when to make it; the plan page and saved plan get timing too."""
+    best = _post(server, "/api/plan/propose", {"goal": "franchise"})
+    assert best["goal"] == "franchise" and best["kind"] == "franchise" and best["resolved"] == f"franchise-{best['year_index']}"
+    assert [c["y"] for c in best["choices"]] == [0, 1, 2, 3] and sum(c["chosen"] for c in best["choices"]) == 1
+    chosen = next(c for c in best["choices"] if c["chosen"])
+    assert [best["start"]["score"], best["end"]["score"]] == chosen["score"] and best["best_why"]
+    one = _post(server, "/api/plan/propose", {"goal": "franchise-2"})
+    assert one["kind"] == "franchise" and one["year_index"] == 2 and one["end"]["score"] >= one["start"]["score"]
+    assert one["start"]["odds"] is None and len(one["franchise_path"]["score"][0]) == 4
+    for R in (best, one):
+        for t in R["trades"]:
+            assert t["goal_score"][1] >= t["goal_score"][0] - 1 and t["when"]["label"] and "notes" in t["when"]
+            assert all(a.get("when") for a in t["alts"])
+        assert sorted(n for g in R["schedule"] for n in g["trades"]) == list(range(1, len(R["trades"]) + 1))
+    if not one["trades"]:
+        return
+    P = _post(server, "/api/plan", {"trades": one["refs"], "goal": "franchise-2"})
+    assert [w and w["type"] for w in P["timing"]["trades"]] == [t["when"]["type"] for t in one["trades"]]
+    trades = [{**ref, "status": "todo"} for ref in one["refs"]]
+    saved = _post(server, "/api/plan/saved", {"trades": trades, "goal": "franchise-2"}, method="PUT")
+    assert saved["plan"]["goal"] == "franchise-2" and all(t.get("when", {}).get("label") for t in saved["plan"]["trades"])
+    _post(server, "/api/plan/saved", {"trades": [], "goal": None}, method="PUT")
+
+
+def test_saved_plan_round_trip(server):
+    """The plan and its settings live on the server; trades are checked against the league."""
+    with urllib.request.urlopen(f"{server}/api/plan/propose?goal=1", timeout=900) as r:
+        out = json.loads(r.read())
+    trades = [{**ref, "status": "todo", "acc": t["acceptance"], "manager": t["manager"],
+               "names": {f"{a['kind']}:{a['id']}": a["name"] for a in t["give"] + t["get"]}} for ref, t in zip(out["refs"], out["trades"])]
+    saved = _post(server, "/api/plan/saved", {"trades": trades, "goal": "1"}, method="PUT")
+    assert saved["plan"]["goal"] == "1" and [t["status"] for t in saved["plan"]["trades"]] == ["todo"] * len(trades)
+    assert all(not t.get("stale") for t in saved["plan"]["trades"])  # nothing has moved yet
+    with pytest.raises(urllib.error.HTTPError):
+        _post(server, "/api/plan/saved", {"trades": [{**trades[0], "status": "maybe"}]} if trades else {"trades": [], "goal": "x"}, method="PUT")
+    S = _post(server, "/api/plan/settings", {"keep": ["player:1"], "sell": ["player:1"], "max_trades": 9, "deep": True}, method="PUT")
+    assert S["settings"]["keep"] == ["player:1"] and S["settings"]["sell"] == [] and S["settings"]["max_trades"] == 6 and S["settings"]["deep"]
+    with urllib.request.urlopen(f"{server}/api/plan/saved", timeout=300) as r:
+        again = json.loads(r.read())
+    assert again["settings"] == S["settings"] and len(again["plan"]["trades"]) == len(trades)
+    _post(server, "/api/plan/settings", {}, method="PUT")
+    _post(server, "/api/plan/saved", {"trades": [], "goal": None}, method="PUT")
 
 
 @pytest.mark.parametrize("path", ["static/manifest.json", "static/icon-192.png", "static/apple-touch-icon.png", "static/logo.svg",

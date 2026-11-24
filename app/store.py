@@ -1,5 +1,6 @@
-"""User-entered data: notes, value overrides and team-window overrides, kept per league
-in data/leagues/<league_id>/user.json so switching leagues never mixes them."""
+"""User-entered data: notes, value overrides, team-window overrides, Home's check-offs and the
+trade plan, kept per league in data/leagues/<league_id>/user.json so switching leagues never
+mixes them (and every device sees the same)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -18,6 +19,8 @@ EMPTY = {
     "window_overrides": {},  # user_id -> "contend" | "rebuild" | "middle"
     "overrides": {"players": {}, "pick_multipliers": {}},  # sleeper_id -> value; "2027-1" or "1" -> multiplier
     "todo_done": {},         # Home's "Do this next" item id -> day you checked it off
+    "plan": {},              # your trade plan: {"trades": [...], "goal", "saved"} (Plan page)
+    "plan_settings": {},     # Propose a plan's settings: keep, sell, skip, max_trades, spend, deep
 }
 
 
@@ -64,6 +67,15 @@ def set_entry(league_id: str, section: str, key: str, value, subsection: str | N
             target.pop(key, None)
         else:
             target[key] = value
+        _save(league_id, data)
+        return data
+
+
+def set_section(league_id: str, section: str, value: dict) -> dict:
+    """Replace a whole section (the trade plan, its settings)."""
+    with _lock:
+        data = load(league_id)
+        data[section] = value
         _save(league_id, data)
         return data
 

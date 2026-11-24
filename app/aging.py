@@ -56,7 +56,7 @@ def _later(ds: list, days: int) -> list:
 
 def build(lg, years: int = 4) -> dict:
     """{"curve": {pos: {age: {"ratio", "n"}}}, "drift": {pos: {band: [average 1y, 2y, 3y ratio]}},
-    "hist": value history used}."""
+    "spread": {pos: {band: [percentiles of the 1y, 2y, 3y ratio / its average]}}, "hist": value history used}."""
     hist = history.value_history(lg, dt.date(lg.season - years, 12, 1))
     return {**fit(hist, lg.players_db), "hist": hist}
 
@@ -116,11 +116,31 @@ def fit(hist: dict, players_db: dict, until: str | None = None) -> dict:
             near = [(rows[b]["ratio"], max(rows[b]["n"], 1) ** 0.5 * (2 if b == a else 1)) for b in (a - 1, a, a + 1) if b in rows]
             smooth[a] = {"ratio": round(max(0.5, min(1.4, sum(x * w for x, w in near) / sum(w for _, w in near))), 3), "n": r["n"]}
         curve[pos] = smooth
-    by_pos = defaultdict(dict)
+    by_pos, spread = defaultdict(dict), defaultdict(dict)
     for (pos, b) in drift:
         steps = [statistics.mean(raw[(pos, b, y)]) for y in HORIZONS if len(raw[(pos, b, y)]) >= MIN_N]
         by_pos[pos][b] = [round(r, 3) for r in steps]
-    return {"curve": curve, "drift": dict(by_pos)}
+        spread[pos][b] = [_quantiles(raw[(pos, b, y)]) for y in HORIZONS if len(raw[(pos, b, y)]) >= MIN_N]
+    return {"curve": curve, "drift": dict(by_pos), "spread": dict(spread)}
+
+
+SPREAD_Q = 20  # quantile steps (every 5%)
+
+
+def _quantiles(ratios: list[float]) -> list[float]:
+    """How a year's (or two or three years') change in value is spread, as multiples of the
+    average change: the 0th, 5th, ... 100th percentiles. The rebuild timeline's playoff odds
+    draw from these, so a projection can bust (players who fell off the rankings count as 0)
+    or beat its average the way similar players' did."""
+    xs = sorted(ratios)
+    m = statistics.mean(xs) or 1.0
+    out = []
+    for i in range(SPREAD_Q + 1):
+        t = i / SPREAD_Q * (len(xs) - 1)
+        j = int(t)
+        f = t - j
+        out.append(round((xs[j] * (1 - f) + xs[min(j + 1, len(xs) - 1)] * f) / m, 3))
+    return out
 
 
 def ratio(curve: dict, pos: str, age: float | None) -> float | None:
