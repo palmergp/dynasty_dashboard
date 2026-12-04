@@ -1633,11 +1633,11 @@ function drawCons(D, only) {
       tip: Object.fromEntries(SRC_KEYS.map(k => [k, `${c.counts[k]} players · ${fmt(c.values[k])} value`])) }));
   stackedBars(host, { rows, keys: SRC_KEYS, labels: SRC_LABELS, max: 100, title: "Roster construction by acquisition source" });
 }
-let _resize;
+let _resize, _resizeT;
 function onResize(...fns) {
   window.removeEventListener("resize", _resize);
-  let t;
-  _resize = () => { clearTimeout(t); t = setTimeout(() => fns.forEach(f => f()), 150); };
+  clearTimeout(_resizeT);  // a redraw the last page left pending mustn't draw into this one
+  _resize = () => { clearTimeout(_resizeT); _resizeT = setTimeout(() => fns.forEach(f => f()), 150); };
   window.addEventListener("resize", _resize);
 }
 
@@ -2672,7 +2672,7 @@ function contractCard(P) {
     ? "No contract on file for him in OverTheCap's data." : "He isn't on an NFL team right now, so there's no contract to show."}</p></div>`;
   const left = C.left > 1 ? `${C.left} seasons left, counting this one` : C.left === 1 ? "this is the last season" : "already over";
   const odds = C.leave_p != null ? Math.round(C.leave_p * 100) : null;
-  const draft = C.draft.round ? `He was drafted in ${C.draft.year}, round ${C.draft.round} (${ord(C.draft.pick)} overall).` : C.draft.year ? "" : "He went undrafted.";
+  const draft = P.draft ? "" : C.draft.round ? `He was drafted in ${C.draft.year}, round ${C.draft.round} (${ord(C.draft.pick)} overall).` : C.draft.year ? "" : "He went undrafted.";  // the draft card has it
   const more = C.deal === "Extension" ? " more" : "";  // an extension's years come after the deal it extends
   const deal = [C.deal, C.signed ? `signed in ${C.signed}` : "", C.team ? `with the ${C.team}` : "", C.years ? `for ${C.years}${more} year${C.years === 1 ? "" : "s"}` : ""].filter(Boolean).join(" ");
   const cap = C.cap.length ? `<div class="scroll"><table data-nosort class="cap-table"><thead><tr><th>Season</th><th class="num">Cap hit</th><th class="num">Guaranteed</th>
@@ -2714,6 +2714,7 @@ async function viewPlayer(pid) {
       </div></div>
     ${a.notes && a.notes.length ? `<ul class="notes">${a.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
   </div>
+  ${draftCard(P)}
   ${contractCard(P)}
   <div class="card" id="pl-stats"><h2>Season stats</h2><p class="muted">Loading…</p></div>
   <div class="card" id="pl-moves"><h2>History in this league</h2><p class="muted">Loading…</p></div>
@@ -2743,55 +2744,351 @@ function drawPlayer(P) {
   const items = P.curve.filter(c => c.age >= 20 && c.age <= 36).map(c => ({ label: String(c.age), value: (c.ratio - 1) * 100, highlight: c.age === age,
     tip: [{ color: c.ratio >= 1 ? "var(--div-s2)" : "var(--div-n2)", value: `${c.ratio >= 1 ? "+" : ""}${((c.ratio - 1) * 100).toFixed(0)}%`, label: `vs. peers · ${c.n} samples` }] }));
   const drawCurve = () => divergingColumns($("#pl-curve"), { items, xLabel: "Age", title: `Typical ${P.player.pos} value change by age` });
-  drawLine(); drawCurve();
-  onResize(drawLine, drawCurve);
+  const dc = $("#dc-chart"), drawDraft = () => { if (dc && dc.isConnected) draftChart(dc, P.draft); };
+  drawLine(); drawCurve(); drawDraft();
+  onResize(drawLine, drawCurve, drawDraft);
   loadPlayerStats(P.player.id);
-  loadPlayerHistory(P.player.id);
+  loadPlayerHistory(P).then(drawJourney => { if (drawJourney) onResize(drawLine, drawCurve, drawDraft, drawJourney); });
 }
+// His real NFL draft capital: where he went, his class, what players drafted around there have
+// done in their first three seasons (and a chart of that across the draft), and how his have gone.
+const DRAFT_OUTCOME = { elite: "an elite season", starter: "a starter season", flex: "a flex-level season at best", bust: "no top-tier season" };
+function draftCard(P) {
+  const D = P.draft;
+  if (!D) return "";
+  const pos = D.pos, cut = D.cuts || {}, W = D.window || 3;
+  const where = D.overall
+    ? `<div class="tile"><div class="k">${D.year} NFL draft</div><div class="v">Round ${D.round} · ${ord(D.overall)}</div>
+        <div class="d muted">${[D.pick ? `pick ${D.pick} of the round` : "", D.team ? `by ${esc(D.team)}` : "", D.college ? esc(D.college) : ""].filter(Boolean).join(" · ")}</div></div>`
+    : `<div class="tile"><div class="k">${D.year} NFL draft</div><div class="v">Undrafted</div><div class="d muted">${D.college ? esc(D.college) : "signed as a free agent"}</div></div>`;
+  const cls = `<div class="tile"><div class="k">In his class</div><div class="v">${D.pos_pick ? `${ord(D.pos_pick)} ${pos} taken` : `${D.class_drafted} ${pos}s drafted`}</div>
+      <div class="d muted">${D.value_rank ? `now ${ord(D.value_rank)} in value of the ${D.class_valued} ${pos}s in his class` : `${D.class_drafted} ${pos}s were drafted`}</div></div>`;
+  const odds = D.odds ? `<div class="tile"><div class="k">${pos}s drafted around ${ord(D.overall)}</div><div class="v">${Math.round(D.odds.hit)}% hit</div>
+      <div class="d muted">had a top-${cut.starter} season in their first ${W} · ${Math.round(D.odds.elite)}% a top-${cut.elite} · ${Math.round(D.odds.bust)}% not even top-${cut.flex}</div></div>` : "";
+  let res;
+  if (!D.seasons) res = `<div class="v">Rookie</div><div class="d muted">this season counts once it's over</div>`;
+  else if (D.seasons < W) {
+    const hit = D.outcome === "elite" || D.outcome === "starter";
+    res = `<div class="v">${hit ? (D.outcome === "elite" ? "Elite already" : "Hit already") : D.best ? `Best ${pos}${D.best}` : "No finish yet"}</div>
+      <div class="d muted">${hit ? `${pos}${D.best} in ${D.best_season} · ` : D.best ? `in ${D.best_season} · ` : ""}${D.seasons} of ${W} seasons in</div>`;
+  } else res = `<div class="v">${{ elite: "Elite", starter: "Hit", flex: "Flex only", bust: "Missed" }[D.outcome] || "–"}</div>
+      <div class="d muted">${D.best ? `best ${pos}${D.best} in ${D.best_season}` : "never a top-tier finish"}</div>`;
+  const hitNow = D.outcome === "elite" || D.outcome === "starter";
+  const beat = D.odds && hitNow && D.odds.hit < 35 ? ` <span class="delta-pos">He beat the odds: only ${Math.round(D.odds.hit)}% of ${pos}s drafted there hit.</span>`
+    : D.odds && D.seasons >= W && D.outcome === "bust" && D.odds.hit >= 50 ? ` <span class="delta-neg">He missed despite ${Math.round(D.odds.hit)}% odds.</span>` : "";
+  return `<div class="card" id="pl-draft"><h2>${hint("Draft capital", HELP.draftCapital)}</h2>
+    <div class="tiles">${where}${cls}${odds}<div class="tile"><div class="k">His first ${W} seasons</div>${res}</div></div>
+    ${D.curve ? `<h3>${hint(`How ${pos}s drafted at each pick have done`, HELP.draftCurve)}</h3><div id="dc-chart"></div>` : ""}
+    <p class="muted small">${D.seasons >= W ? `He had ${DRAFT_OUTCOME[D.outcome] || "no ranked season"} in his first ${W}.` : ""}${beat}${D.overall ? "" : " He went undrafted; the rates are for drafted players."}
+      ${D.curve ? `Rates: every ${pos} drafted ${D.curve.from}–${D.curve.to} (${D.curve.n} players), by fantasy finish in points per game over their first ${W} seasons.` : ""}</p></div>`;
+}
+// Hit and elite rates across the draft for his position (log scale), his pick marked.
+function draftChart(host, D) {
+  if (!host || !D || !D.curve) return;
+  host.classList.add("chart");
+  host.replaceChildren();
+  const C = D.curve, W = Math.max(280, host.clientWidth), H = 170, m = { l: 40, r: 12, t: 14, b: 34 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b, hi = Math.log(C.grid[C.grid.length - 1]);
+  const x = k => m.l + Math.log(k) / hi * iw;
+  const ymax = Math.min(100, Math.ceil(Math.max(...C.hit) / 20) * 20 || 20), y = v => m.t + ih - v / ymax * ih;
+  const svg = svgEl("svg", { width: W, height: H, role: "img",
+    "aria-label": `Share of ${D.pos}s with a starter season by overall pick: ${Math.round(C.hit[0])}% at pick 1, ${Math.round(C.hit[C.hit.length - 1])}% at the end of the draft${D.overall ? `; ${Math.round(D.odds.hit)}% around ${ord(D.overall)}, where he went` : ""}` });
+  const text = (tx, ty, str, a = {}) => { const e = svgEl("text", { x: tx, y: ty, "font-size": 11, fill: "var(--chart-muted)", ...a }); e.textContent = str; svg.append(e); };
+  for (let v = 0; v <= ymax; v += ymax / 4) {
+    svg.append(svgEl("line", { x1: m.l, x2: m.l + iw, y1: y(v), y2: y(v), stroke: v ? "var(--grid)" : "var(--axis)", "stroke-width": 1 }));
+    text(m.l - 6, y(v) + 4, `${v}%`, { "text-anchor": "end" });
+  }
+  for (const k of iw < 420 ? [1, 10, 32, 100, 250] : [1, 5, 10, 32, 64, 100, 160, 250]) if (k <= C.grid[C.grid.length - 1]) text(x(k), H - 18, String(k), { "text-anchor": "middle" });
+  text(m.l + iw / 2, H - 3, "Overall pick", { "text-anchor": "middle" });
+  const path = vals => C.grid.map((k, i) => `${i ? "L" : "M"}${x(k).toFixed(1)},${y(vals[i]).toFixed(1)}`).join("");
+  svg.append(svgEl("path", { d: path(C.hit), fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round" }));
+  svg.append(svgEl("path", { d: path(C.elite), fill: "none", stroke: "var(--series-2)", "stroke-width": 2, "stroke-linejoin": "round" }));
+  if (D.overall) {
+    const px = x(D.overall), right = px < m.l + iw - 90;
+    svg.append(svgEl("line", { x1: px, x2: px, y1: m.t, y2: m.t + ih, stroke: "var(--text-2)", "stroke-width": 1, "stroke-dasharray": "3 3" }));
+    svg.append(svgEl("circle", { cx: px, cy: y(D.odds.hit), r: 5, fill: "var(--series-1)", stroke: "var(--panel)", "stroke-width": 2 }));
+    svg.append(svgEl("circle", { cx: px, cy: y(D.odds.elite), r: 5, fill: "var(--series-2)", stroke: "var(--panel)", "stroke-width": 2 }));
+    text(right ? px + 8 : px - 8, m.t + 10, `${ord(D.overall)} overall`, { "text-anchor": right ? "start" : "end", fill: "var(--text)", "font-weight": 600 });
+  }
+  // Hover: the rates at the nearest pick.
+  const cross = svgEl("line", { y1: m.t, y2: m.t + ih, stroke: "var(--chart-muted)", "stroke-width": 1, visibility: "hidden" });
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent", tabindex: 0, class: "hit",
+    "aria-label": "Rates by overall pick; use the left and right arrow keys to move along the draft" });
+  svg.append(cross, hit);
+  host.append(svg);
+  host.insertAdjacentHTML("beforeend", legendHTML([{ label: `Top-${D.cuts.starter} season (hit)`, color: "var(--series-1)" }, { label: `Top-${D.cuts.elite} season (elite)`, color: "var(--series-2)" }]));
+  const tip = document.createElement("div"); tip.className = "viz-tip"; tip.hidden = true; host.append(tip);
+  let cur = -1;
+  const show = i => {
+    cur = i;
+    const px = x(C.grid[i]);
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    tipRows(tip, `${D.pos}s drafted around ${ord(C.grid[i])}`, [{ color: "var(--series-1)", value: `${Math.round(C.hit[i])}%`, label: "hit" },
+      { color: "var(--series-2)", value: `${Math.round(C.elite[i])}%`, label: "elite" }, { color: "var(--chart-muted)", value: `${Math.round(C.bust[i])}%`, label: "neither" }]);
+    placeTip(tip, host, px, y(C.hit[i]));
+  };
+  const hide = () => { cross.setAttribute("visibility", "hidden"); tip.hidden = true; };
+  hit.addEventListener("pointermove", ev => {
+    const lk = (ev.clientX - svg.getBoundingClientRect().left - m.l) / iw * hi;
+    let best = 0; C.grid.forEach((g, i) => { if (Math.abs(Math.log(g) - lk) < Math.abs(Math.log(C.grid[best]) - lk)) best = i; });
+    show(best);
+  });
+  hit.addEventListener("pointerleave", hide);
+  hit.addEventListener("blur", hide);
+  hit.addEventListener("focus", () => show(cur >= 0 ? cur : D.overall ? Math.max(0, C.grid.findIndex(g => g >= D.overall)) : 0));
+  hit.addEventListener("keydown", ev => {
+    if (ev.key === "ArrowLeft") { show(Math.max(0, cur - 1)); ev.preventDefault(); }
+    if (ev.key === "ArrowRight") { show(Math.min(C.grid.length - 1, cur + 1)); ev.preventDefault(); }
+  });
+}
+Object.assign(HELP, {
+  draftCapital: "Where the NFL drafted him (DynastyProcess's player IDs; the drafting team from nflverse). Draft capital is the NFL's own bet on a player, and one of the best single signs of how much he'll play early. In his class: how many at his position went before him, and where the market ranks him among them now. The hit rates are for every player at his position drafted around the same overall pick since 2000, judged on their first three seasons: hit = a starter season (top 24 at RB/WR, top 12 at TE, and for QBs by your league's QB count), elite = top 12 (top 6 at TE). His own first three seasons are judged the same way; a season counts once it's over.",
+  draftCurve: "Each line is the share of players at his position drafted at that overall pick (smoothed with the picks around it) who had a starter season, or an elite one, in their first three NFL seasons. The dashed line is where he went. Hover for the rates at any pick.",
+});
 Object.assign(HELP, {
   posRank: "Rank at his position in fantasy points, scored with your league's settings. Per game only counts players who played at least half the weeks.",
   weekRank: "His finish at his position that week, in your league's scoring. Top 12 is a starter-level week in a 12-team league.",
 });
-// His path through the league: every draft, trade, claim, pickup and drop, oldest first.
+// His path through the league: every draft, trade, claim, pickup and drop, oldest first. On a wide
+// screen, his value line shaded by who had him, each move numbered on it, and the moves as cards
+// below. On a phone, a compact line, then the moves stacked down a rail colored by who had him.
 const MOVE = { drafted: ["Drafted", "res-even"], traded: ["Traded", "acc-Possible"], claimed: ["Claimed", "acc-Likely"],
   added: ["Picked up", "acc-Likely"], dropped: ["Dropped", "acc-Unlikely"], commissioner: ["Commissioner", "res-even"] };
-async function loadPlayerHistory(pid) {
-  let J;
-  try { J = await api(`/api/player/${encodeURIComponent(pid)}/history`); }
-  catch (e) { const h = $("#pl-moves"); if (h) h.innerHTML = `<h2>History in this league</h2><div class="warnbox">${esc(e.message)}</div>`; return; }
-  const host = $("#pl-moves");
-  if (!host) return;
-  const who = n => `<b>${esc(n || "Unowned team")}</b>`;
+const JR_COLORS = ["var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)"];  // managers, in the order they had him
+const DAY_MS = 864e5;
+const spanText = d => d < 1 ? "under a day" : d < 1.5 ? "1 day" : d < 14 ? `${Math.round(d)} days` : d < 61 ? `${Math.round(d / 7)} weeks`
+  : d < 730 ? `${Math.round(d / 30.44)} months` : `${(d / 365.25).toFixed(1)} years`;
+const moveTitle = m => {
+  const n = x => x || "an unowned team";
+  return m.kind === "drafted" ? `Drafted by ${n(m.to)}` : m.kind === "traded" ? `Traded to ${n(m.to)}`
+    : m.kind === "claimed" ? `Claimed by ${n(m.to)}${m.bid != null ? ` for $${m.bid}` : ""}` : m.kind === "added" ? `Picked up by ${n(m.to)}`
+    : m.kind === "dropped" ? `Dropped by ${n(m.from)}` : `Moved to ${n(m.to)}`;
+};
+// The rest of a move, as lines of HTML: the draft slot, both sides of a trade, who was dropped for whom.
+function moveDetails(m) {
   const assets = xs => xs.map(x => x.kind === "player" ? `${posBadge(x.pos)} ${pName(x)}` : esc(x.name)).join(", ");
   const withFaab = (xs, faab) => [assets(xs), faab ? `$${faab} FAAB` : ""].filter(Boolean).join(", ");
-  const line = m => {
-    const when = `${esc(m.date)}${m.week ? ` · ${m.season} wk ${m.week}` : ` · ${m.season}`}`;
-    let what = "", more = "";
-    if (m.kind === "drafted") what = `by ${who(m.to)} · ${esc(m.draft)}, round ${m.round}, pick ${m.pick_no}`;
-    else if (m.kind === "traded") {
-      what = `${who(m.from)} → ${who(m.to)}`;
-      const came = withFaab(m.came_with, m.faab_to), back = withFaab(m.sent_back, m.faab_back);
-      more = (came ? `<div class="small">Also to ${esc(m.to)}: ${came}</div>` : "") + (back ? `<div class="small">${esc(m.from)} got: ${back}</div>` : "");
-    }
-    else if (m.kind === "claimed") what = `by ${who(m.to)}${m.bid != null ? ` for $${m.bid}` : ""}${m.dropping ? ` <span class="muted">(dropped ${esc(m.dropping)})</span>` : ""}`;
-    else if (m.kind === "added") what = `by ${who(m.to)} as a free agent${m.dropping ? ` <span class="muted">(dropped ${esc(m.dropping)})</span>` : ""}`;
-    else if (m.kind === "dropped") what = `by ${who(m.from)}${m.for_player ? ` <span class="muted">(to add ${esc(m.for_player)})</span>` : ""}`;
-    else what = `to ${who(m.to)}`;
-    const mine = J.me && (m.to_uid === J.me || m.from_uid === J.me);
-    const [label, cls] = MOVE[m.kind] || [m.kind, "res-even"];
-    return `<li class="${mine ? "mine" : ""}"><div class="row spread" style="gap:8px;align-items:flex-start">
-        <div><span class="badge ${cls}">${label}</span> ${what}${more}</div>
-        <div class="num small" style="white-space:nowrap">${m.value != null ? `${fmt(m.value)}<div class="muted">value then</div>` : ""}</div></div>
-      <div class="muted small">${when}</div></li>`;
-  };
-  const path = J.managers.length ? ` · ${J.managers.length === 1 ? "one manager" : `${J.managers.length} managers`}: ${J.managers.map(esc).join(" → ")}` : "";
-  host.innerHTML = `<h2>${hint("History in this league", HELP.playerMoves)}</h2>
-    ${J.moves.length ? `<p class="muted small">${J.moves.length} move${J.moves.length === 1 ? "" : "s"}${path}</p>
-      <ol class="journey">${J.moves.map(line).join("")}
-        <li class="journey-now"><span class="badge ${J.now ? "acc-Likely" : "res-even"}">Now</span> ${J.now ? `on <a href="#/team/${J.now_roster}">${esc(J.now)}</a>` : "free agent"}</li></ol>`
-      : `<p class="muted">No moves in this league's history${J.now ? `. He's been on ${esc(J.now)}'s roster since before it starts` : ""}.</p>`}`;
+  const out = [];
+  if (m.kind === "drafted") out.push(`${esc(m.draft)}, round ${m.round}, pick ${m.pick_no}`);
+  if (m.kind === "traded") {
+    const came = withFaab(m.came_with, m.faab_to), back = withFaab(m.sent_back, m.faab_back);
+    if (came) out.push(`<span class="muted">With him:</span> ${came}`);
+    if (back) out.push(`<span class="muted">${esc(m.from || "They")} got:</span> ${back}`);
+  }
+  if ((m.kind === "claimed" || m.kind === "added") && m.dropping) out.push(`<span class="muted">Dropped</span> ${esc(m.dropping)}`);
+  if (m.kind === "dropped" && m.for_player) out.push(`<span class="muted">To add</span> ${esc(m.for_player)}`);
+  return out;
 }
-HELP.playerMoves = "Every move he's made in this league, across every season (and linked older leagues): drafted, traded (with the rest of the deal), claimed off waivers, picked up as a free agent, dropped. Managers are whoever ran each team at the time. Value then is his weekly DynastyProcess value that day, on the app's scale. Your moves are highlighted.";
+// Colors and time spans for who had him (stints from the server; manager null = free agent).
+function journeyModel(J) {
+  const today = localToday(), colors = {};
+  let k = 0;
+  for (const s of J.stints) if (s.manager && !(s.manager in colors)) colors[s.manager] = JR_COLORS[k++] || "var(--context-line)";
+  const stints = J.stints.map(s => {
+    const a = s.start ? Date.parse(s.start) : null, b = Date.parse(s.end || today);
+    return { ...s, a, b, days: a != null ? (b - a) / DAY_MS : null, color: s.manager ? colors[s.manager] : "var(--chart-muted)" };
+  });
+  return { today, colors, stints };
+}
+/** His weekly value from his first move to today: shaded and colored by who had him, a marker
+ *  at each move (numbered, with a short label where there's room, on a wide screen), and a
+ *  crosshair tooltip naming who had him then. Returns false when there are no values to draw. */
+function journeyChart(host, J, D, M, name) {
+  host.classList.add("chart");
+  host.replaceChildren();
+  const W = Math.max(280, host.clientWidth), narrow = W < 560;
+  const H = narrow ? 168 : 320;
+  const m = narrow ? { l: 6, r: 46, t: 14, b: 22 } : { l: 48, r: 70, t: 20, b: 28 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const now = Date.parse(M.today), first = Date.parse(J.moves[0].date);
+  const t0 = first - 12 * DAY_MS, t1 = now + 4 * DAY_MS;
+  const x = t => m.l + (t - t0) / (t1 - t0) * iw;
+  // Points: weekly values since his first move, each move's value on its day, and today's.
+  const pts = [];
+  D.dates.forEach((d, i) => { const t = Date.parse(d); if (D.values[i] != null && t >= first && t <= now) pts.push({ t, v: D.values[i], date: d }); });
+  J.moves.forEach((mv, i) => { if (mv.value != null) pts.push({ t: Date.parse(mv.date), v: mv.value, date: mv.date, move: i }); });
+  if (J.value_now != null) pts.push({ t: now, v: J.value_now, date: M.today });
+  pts.sort((a, b) => a.t - b.t || (a.move != null) - (b.move != null));
+  if (pts.length < 2) return false;
+  const ticks = niceTicks(Math.max(1, ...pts.map(p => p.v)), narrow ? 2 : 4), ymax = ticks[ticks.length - 1];
+  const y = v => m.t + ih - v / ymax * ih;
+  const stintAt = t => M.stints.reduce((hit, s) => ((s.a == null || s.a <= t) && t <= s.b ? s : hit), null);
+  const svg = svgEl("svg", { width: W, height: H, role: "img",
+    "aria-label": `${name}'s value since ${dateLabel(J.moves[0].date)}, shaded by who had him: ${J.moves.length} moves${J.value_now != null ? `, ${fmt(J.value_now)} now` : ""}` });
+  const text = (tx, ty, str, a = {}) => { const e = svgEl("text", { x: tx, y: ty, "font-size": 11, fill: "var(--chart-muted)", ...a }); e.textContent = str; svg.append(e); return e; };
+
+  // Who had him: a light band each (named in the legend above), a gap between neighbours.
+  for (const s of M.stints) {
+    if (!s.manager) continue;
+    const a = x(Math.max(s.a ?? t0, t0)), b = x(Math.min(s.b, t1));
+    svg.append(svgEl("rect", { x: a, y: m.t, width: Math.max(0, b - a), height: ih, fill: s.color, "fill-opacity": 0.1 }));
+  }
+  for (const s of M.stints.slice(1)) if (s.a != null && s.a > t0) svg.append(svgEl("line", { x1: x(s.a), x2: x(s.a), y1: m.t, y2: m.t + ih, stroke: "var(--panel)", "stroke-width": 2 }));
+  for (const tv of ticks) {
+    svg.append(svgEl("line", { x1: m.l, x2: m.l + iw, y1: y(tv), y2: y(tv), stroke: tv === 0 ? "var(--axis)" : "var(--grid)", "stroke-width": 1 }));
+    if (!narrow) text(m.l - 8, y(tv) + 4, fmt(tv), { "text-anchor": "end" });
+  }
+  if (narrow) {
+    const d0 = new Date(first);
+    text(x(first), H - 6, `${MONTHS[d0.getMonth()]} '${String(d0.getFullYear()).slice(2)}`);
+    text(x(now), H - 6, "Now", { "text-anchor": "end" });
+  } else {
+    const months = [];
+    for (let d = new Date(new Date(t0).getFullYear(), new Date(t0).getMonth() + 1, 1); d.getTime() <= t1; d.setMonth(d.getMonth() + 1)) months.push(new Date(d));
+    const every = Math.max(1, Math.ceil(months.length / Math.max(2, Math.floor(iw / 90))));
+    months.filter((_, i) => i % every === 0).forEach(d => text(x(d.getTime()), H - 8, `${MONTHS[d.getMonth()]} '${String(d.getFullYear()).slice(2)}`, { "text-anchor": "middle" }));
+  }
+
+  // The line, one piece per stint in its color (dashed while a free agent); dotted across gaps in the weekly values.
+  for (const s of M.stints) {
+    const seg = pts.filter(p => (s.a == null || p.t >= s.a) && p.t <= s.b);
+    if (seg.length < 2) continue;
+    let d = "", gaps = "";
+    seg.forEach((p, i) => {
+      const xy = `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`;
+      if (i && p.t - seg[i - 1].t > 21 * DAY_MS) { gaps += `M${x(seg[i - 1].t).toFixed(1)},${y(seg[i - 1].v).toFixed(1)}L${xy}`; d += `M${xy}`; }
+      else d += `${i ? "L" : "M"}${xy}`;
+    });
+    svg.append(svgEl("path", { d, fill: "none", stroke: s.color, "stroke-width": s.manager ? (narrow ? 2 : 2.5) : 1.5,
+      "stroke-dasharray": s.manager ? "none" : "4 4", "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    if (gaps) svg.append(svgEl("path", { d: gaps, fill: "none", stroke: s.color, "stroke-width": 1.5, "stroke-dasharray": "2 5", "stroke-linecap": "round" }));
+  }
+
+  // A marker at each move; on a wide screen its number (as on the cards below) and a short label where there's room.
+  const boxes = [], free = (b, more = []) => ![...boxes, ...more].some(o => b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1);
+  const line = pts.map(p => ({ x0: x(p.t) - 2, x1: x(p.t) + 2, y0: y(p.v) - 2, y1: y(p.v) + 2 }));
+  const mx = J.moves.map(mv => x(Date.parse(mv.date)));
+  const roomy = i => mx.every((v, j) => j === i || Math.abs(v - mx[i]) >= 64);
+  J.moves.forEach((mv, i) => {
+    if (mv.value == null) return;
+    const px = x(Date.parse(mv.date)), py = y(mv.value), r = narrow ? 4 : 5.5;
+    if (mv.kind === "drafted") svg.append(svgEl("polygon", { points: `${px},${py - r - 1} ${px + r + 1},${py} ${px},${py + r + 1} ${px - r - 1},${py}`, fill: "var(--panel)", stroke: "var(--text-2)", "stroke-width": 2 }));
+    else if (mv.kind === "traded") svg.append(svgEl("circle", { cx: px, cy: py, r, fill: "var(--panel)", stroke: "var(--text-2)", "stroke-width": 2 }));
+    else if (mv.kind === "dropped") svg.append(svgEl("circle", { cx: px, cy: py, r: r - 1, fill: "var(--panel)", stroke: "var(--chart-muted)", "stroke-width": 2 }));
+    else svg.append(svgEl("circle", { cx: px, cy: py, r: r - 0.5, fill: M.colors[mv.to] || "var(--chart-muted)", stroke: "var(--panel)", "stroke-width": 2 }));
+    if (narrow) return;
+    let by = py - 18, down = false;
+    for (let k = 0; k < 8 && !free({ x0: px - 9, x1: px + 9, y0: by - 9, y1: by + 9 }); k++) {
+      by += down ? 18 : -18;
+      if (by < m.t + 9 && !down) { down = true; by = py + 18; }
+    }
+    boxes.push({ x0: px - 9, x1: px + 9, y0: by - 9, y1: by + 9 });
+    svg.append(svgEl("circle", { cx: px, cy: by, r: 8.5, fill: "var(--text-2)" }));
+    text(px, by + 3.5, String(i + 1), { "text-anchor": "middle", "font-size": 10, "font-weight": 700, fill: "var(--panel)" });
+    const lab = `${(MOVE[mv.kind] || [mv.kind])[0]} · ${fmt(mv.value)}`, w = lab.length * 6.3;
+    const right = { x0: px + 11, x1: px + 13 + w, y0: by - 8, y1: by + 8 }, left = { x0: px - 13 - w, x1: px - 11, y0: by - 8, y1: by + 8 };
+    const ax = Math.min(Math.max(m.l, px - w / 2), W - 4 - w), above = { x0: ax, x1: ax + w, y0: by - 26, y1: by - 10 };
+    const side = !roomy(i) ? null : [right, left, above].find(b => b.x0 >= 4 && b.x1 <= W - 4 && b.y0 >= 0 && free(b, line));
+    if (side) {
+      boxes.push(side);
+      if (side === above) text(ax, by - 14, lab, { "font-size": 12, fill: "var(--text)" });
+      else text(side === right ? px + 12 : px - 12, by + 4, lab, { "text-anchor": side === right ? "start" : "end", "font-size": 12, fill: "var(--text)" });
+    }
+  });
+  // Today.
+  if (J.value_now != null) {
+    const px = x(now), py = y(J.value_now), cur = stintAt(now);
+    svg.append(svgEl("circle", { cx: px, cy: py, r: narrow ? 4.5 : 6, fill: cur && cur.manager ? cur.color : "var(--chart-muted)", stroke: "var(--panel)", "stroke-width": 2 }));
+    if (narrow) text(px + 7, py + 4, fmt(J.value_now), { "font-weight": 700, fill: "var(--text)" });
+    else { text(px + 10, py - 2, "Now", { "font-weight": 700, "font-size": 12, fill: "var(--text)" }); text(px + 10, py + 12, fmt(J.value_now), { "font-size": 12, fill: "var(--text)" }); }
+  }
+
+  // Hover: a crosshair on the nearest point, with who had him then and any move that day.
+  const cross = svgEl("line", { y1: m.t, y2: m.t + ih, stroke: "var(--chart-muted)", "stroke-width": 1, visibility: "hidden" });
+  const dot = svgEl("circle", { r: 4, stroke: "var(--panel)", "stroke-width": 2, visibility: "hidden" });
+  const hit = svgEl("rect", { x: m.l, y: m.t, width: iw, height: ih, fill: "transparent", tabindex: 0, class: "hit",
+    "aria-label": "His value by date; use the left and right arrow keys to move between dates" });
+  svg.append(cross, dot, hit);
+  host.append(svg);
+  const tip = document.createElement("div"); tip.className = "viz-tip"; tip.hidden = true; host.append(tip);
+  let cur = -1;
+  const show = i => {
+    cur = i;
+    const p = pts[i], px = x(p.t), s = stintAt(p.t);
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", px); dot.setAttribute("cy", y(p.v)); dot.setAttribute("fill", s ? s.color : "var(--chart-muted)"); dot.setAttribute("visibility", "visible");
+    tipRows(tip, dateLabel(p.date), [{ color: s ? s.color : "var(--chart-muted)", value: fmt(p.v), label: s && s.manager ? s.manager : "Free agent", hl: true },
+      ...J.moves.filter(mv => mv.date === p.date).map(mv => ({ color: "transparent", value: "", label: moveTitle(mv) }))]);
+    placeTip(tip, host, px, y(p.v));
+  };
+  const hide = () => { cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); tip.hidden = true; };
+  hit.addEventListener("pointermove", ev => {
+    const t = t0 + (ev.clientX - svg.getBoundingClientRect().left - m.l) / iw * (t1 - t0);
+    let best = 0; pts.forEach((p, i) => { if (Math.abs(p.t - t) < Math.abs(pts[best].t - t)) best = i; });
+    show(best);
+  });
+  hit.addEventListener("pointerleave", hide);
+  hit.addEventListener("blur", hide);
+  hit.addEventListener("focus", () => show(cur < 0 ? pts.length - 1 : cur));
+  hit.addEventListener("keydown", ev => {
+    if (ev.key === "ArrowLeft") { show(Math.max(0, cur - 1)); ev.preventDefault(); }
+    if (ev.key === "ArrowRight") { show(Math.min(pts.length - 1, cur + 1)); ev.preventDefault(); }
+  });
+  return true;
+}
+async function loadPlayerHistory(P) {
+  let J;
+  try { J = await api(`/api/player/${encodeURIComponent(P.player.id)}/history`); }
+  catch (e) { const h = $("#pl-moves"); if (h) h.innerHTML = `<h2>History in this league</h2><div class="warnbox">${esc(e.message)}</div>`; return null; }
+  const host = $("#pl-moves");
+  if (!host) return null;
+  const head = `<h2>${hint("History in this league", HELP.playerMoves)}</h2>`;
+  if (!J.moves.length) {
+    host.innerHTML = head + `<p class="muted">No moves in this league's history${J.now ? `. He's been on ${esc(J.now)}'s roster since before it starts` : ""}.</p>`;
+    return null;
+  }
+  const M = journeyModel(J), last = M.stints[M.stints.length - 1];
+  const mine = mv => J.me && (mv.to_uid === J.me || mv.from_uid === J.me);
+  const you = ' <span class="badge w-middle">you</span>';
+  const change = (a, b) => { if (!a || b == null) return ""; const p = Math.round((b / a - 1) * 100); return p ? `<span class="${signCls(p)}">${p > 0 ? "+" : ""}${p}%</span>` : ""; };
+  const nowColor = last && last.manager ? last.color : "var(--chart-muted)";
+  const nowText = J.now ? `On <a href="#/team/${J.now_roster}">${esc(J.now)}</a>` : "Free agent";
+  const since = last && last.value_in && J.value_now != null
+    ? `${J.value_now >= last.value_in ? "Up" : "Down"} ${Math.abs(Math.round((J.value_now / last.value_in - 1) * 100))}% since ${last.manager ? `${esc(last.manager)} got him` : "he was dropped"}.` : "";
+  // Who had him, and for how long in all.
+  const held = {};
+  for (const s of M.stints) if (s.manager) held[s.manager] = (held[s.manager] || 0) + (s.days || 0);
+  const legend = `<div class="legend jr-legend">${Object.entries(M.colors).map(([mgr, c]) => {
+    const isMe = M.stints.some(s => s.manager === mgr && s.mine);
+    return `<span><i class="rk" style="background:${c}"></i>${esc(mgr)}${isMe ? you : ""} <span class="muted">· ${spanText(held[mgr])}</span></span>`;
+  }).join("")}${M.stints.some(s => !s.manager) ? '<span><i class="lk jr-fa"></i>Free agent</span>' : ""}</div>`;
+  // Wide screens: a card per move, numbered as on the chart.
+  const cards = J.moves.map((mv, i) => {
+    const [label, cls] = MOVE[mv.kind] || [mv.kind, "res-even"];
+    return `<div class="jr-move${mine(mv) ? " mine" : ""}"><div class="jr-head"><span class="jr-num">${i + 1}</span><span class="badge ${cls}">${label}</span>
+        <span class="muted small">${esc(dateLabel(mv.date))}${mv.week ? ` · wk ${mv.week}` : ""}</span></div>
+      <div><b>${esc(moveTitle(mv))}</b></div>${moveDetails(mv).map(l => `<div class="small">${l}</div>`).join("")}
+      ${mv.value != null ? `<div class="muted small">Value ${fmt(mv.value)}</div>` : ""}</div>`;
+  }).join("") + `<div class="jr-move jr-now"><div class="jr-head"><span class="jr-dot" style="background:${nowColor}"></span><b>Now</b></div>
+      <div>${nowText}</div>${since ? `<div class="small">${since}</div>` : ""}${J.value_now != null ? `<div class="muted small">Value ${fmt(J.value_now)}</div>` : ""}</div>`;
+  // Phones: the moves down a rail, with each stretch between them in the color of who had him.
+  const stintRow = s => `<li class="jr-stint${s.mine ? " mine" : ""}"><span class="jr-mark"><b class="${s.manager ? "" : "jr-fa"}"${s.manager ? ` style="background:${s.color}"` : ""}></b></span>
+    <div class="jr-body"><b>${s.manager ? esc(s.manager) : "Free agent"}</b>${s.mine ? you : ""} · ${s.days != null ? spanText(s.days) + (s.end ? "" : " so far") : "from before the league's history"}
+      ${s.value_in && s.value_out != null ? `<div class="small">${fmt(s.value_in)} → ${fmt(s.value_out)} ${change(s.value_in, s.value_out)}</div>` : ""}</div></li>`;
+  const markCls = mv => mv.kind === "drafted" ? "draft" : mv.kind === "traded" ? "trade" : mv.kind === "dropped" ? "drop" : "in";
+  const eventRow = mv => `<li class="jr-event${mine(mv) ? " mine" : ""}"><span class="jr-mark"><i class="${markCls(mv)}"${markCls(mv) === "in" ? ` style="background:${M.colors[mv.to] || "var(--chart-muted)"}"` : ""}></i></span>
+    <div class="jr-body"><b>${esc(moveTitle(mv))}</b> <span class="muted">· ${esc(dateLabel(mv.date))}</span>${moveDetails(mv).map(l => `<div class="small">${l}</div>`).join("")}
+      ${mv.value != null ? `<div class="muted small">Value ${fmt(mv.value)}</div>` : ""}</div></li>`;
+  const rail = [];
+  let si = 0;
+  if (M.stints[0] && M.stints[0].start == null) rail.push(stintRow(M.stints[si++]));
+  for (const mv of J.moves) {
+    rail.push(eventRow(mv));
+    if ((mv.kind === "dropped" || mv.to) && M.stints[si]) rail.push(stintRow(M.stints[si++]));
+  }
+  rail.push(`<li class="jr-event"><span class="jr-mark"><i class="now" style="background:${nowColor}"></i></span>
+    <div class="jr-body"><b>Now</b> · ${nowText}${J.value_now != null ? `<div class="muted small">Value ${fmt(J.value_now)}</div>` : ""}</div></li>`);
+  const path = ` · ${J.managers.length === 1 ? "one manager" : `${J.managers.length} managers`}: ${J.managers.map(esc).join(" → ")}`;
+  host.innerHTML = `${head}<p class="muted small">${J.moves.length} move${J.moves.length === 1 ? "" : "s"}${J.managers.length ? path : ""}</p>
+    ${legend}<div id="jr-chart" class="jr-chart"></div>
+    <div class="jr-moves">${cards}</div>
+    <ol class="jr-rail">${rail.join("")}</ol>`;
+  const h = host.querySelector("#jr-chart");
+  const draw = () => { if (h.isConnected && !journeyChart(h, J, { dates: P.dates, values: P.history }, M, P.player.name)) h.remove(); };
+  draw();
+  return draw;
+}
+HELP.playerMoves = "Every move he's made in this league, across every season (and linked older leagues): drafted, traded (with the rest of the deal), claimed off waivers, picked up as a free agent, dropped. The line is his weekly DynastyProcess value on the app's scale, shaded and colored by who had him (dashed while he was a free agent, dotted where the weekly values have a gap); hover it for the date and who had him. Each move is numbered on the line and in the cards below. Managers are whoever ran each team at the time. Your moves are highlighted.";
 const GAME_STATUS = { bye: "Bye", out: "Didn't play", no_team: "No team" };
 async function loadPlayerStats(pid) {
   let S;

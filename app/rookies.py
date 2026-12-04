@@ -91,13 +91,15 @@ def _finishes(first: int, last: int) -> dict:
 
 
 def _nfl_draft() -> list:
-    """[[season, gsis_id, pos, name, overall pick], ...] for QB/RB/WR/TE drafted since LONG_FROM."""
+    """[[season, gsis_id, pos, name, overall pick, round, team], ...] for QB/RB/WR/TE drafted
+    since LONG_FROM (team: Pro Football Reference's code for the team that drafted him)."""
     def fetch():
         r = _http.get(DRAFT_URL)
         r.raise_for_status()
-        t = pq.read_table(io.BytesIO(r.content), columns=["season", "gsis_id", "position", "pfr_player_name", "pick"]).to_pydict()
-        return [[s, g, p, n, k] for s, g, p, n, k in zip(*t.values()) if s and s >= LONG_FROM and g and p in POSITIONS]
-    return cached("nflverse:draftpicks:v3", 7 * 24 * 3600, fetch)
+        cols = ["season", "gsis_id", "position", "pfr_player_name", "pick", "round", "team"]
+        t = pq.read_table(io.BytesIO(r.content), columns=cols).to_pydict()
+        return [[s, g, p, n, k, rd, tm] for s, g, p, n, k, rd, tm in zip(*(t[c] for c in cols)) if s and s >= LONG_FROM and g and p in POSITIONS]
+    return cached("nflverse:draftpicks:v4", 7 * 24 * 3600, fetch)
 
 
 def _july(commits: list, y: int) -> dict | None:
@@ -178,7 +180,7 @@ def analyze(lg) -> dict:
     by_fp = {r["fantasypros_id"]: r for r in ids if r.get("fantasypros_id") not in (None, "", "NA")}
     by_name = {(name_key(r["name"]), r["position"]): r for r in ids if r.get("name")}
     commits = history._commits(f"{FIRST_CLASS}-01-01", "files/values.csv")
-    draft_by_name = {(name_key(n or ""), p): g for _, g, p, n, _ in _nfl_draft()}
+    draft_by_name = {(name_key(n or ""), p): g for _, g, p, n, *_ in _nfl_draft()}
     picks = _classes(lg, commits, by_fp, by_name, draft_by_name, n_teams, rounds, superflex)
     finish = _finishes(min(LONG_FROM, FIRST_CLASS), last)
     to_app = lg.values.mappers.get("dynastyprocess") or (lambda v: v)
@@ -237,6 +239,7 @@ def analyze(lg) -> dict:
     longevity = _longevity(finish, th, last)
     capital = _capital(finish, th, last)
     prospects = _prospects(lg, ids, capital, finish, th, last)
+    drafted = _drafted(ids, finish, th, last)
     curves = _curves(picks, n_teams * rounds)
     slot_tiers = []
     for r in range(1, rounds + 1):
@@ -258,7 +261,7 @@ def analyze(lg) -> dict:
             "thresholds": th, "classes": sorted({p["cls"] for p in picks}), "complete_classes": complete_classes,
             "by_round": by_round, "by_pos": by_pos, "payoff": payoff, "value_curve": value_curve, "value_years": VALUE_YEARS,
             "longevity": longevity, "picks": picks, "min_games": MIN_GAMES, "curves": curves, "slot_tiers": slot_tiers,
-            "capital": capital, "prospects": prospects}
+            "capital": capital, "prospects": prospects, "drafted": drafted}
 
 
 CAPITAL_BW = 0.30       # kernel width in log(overall pick)
@@ -272,7 +275,7 @@ def _capital(finish: dict, th: dict, last: int) -> dict:
     overall pick: kernel-smoothed in log(pick), plus plain rates by draft range."""
     import math
     rows = defaultdict(list)  # pos -> [(log pick, outcome)]
-    for season, gsis, pos, _, pick in _nfl_draft():
+    for season, gsis, pos, _, pick, *_ in _nfl_draft():
         if season + WINDOW - 1 > last or not pick:
             continue
         o, _, _ = _outcome({"cls": season, "gsis": gsis, "pos": pos}, finish, th, last)
@@ -326,6 +329,62 @@ def _prospects(lg, ids: list, capital: dict, finish: dict, th: dict, last: int) 
     return out
 
 
+TEAM_CODES = {"NWE": "NE", "GNB": "GB", "KAN": "KC", "LVR": "LV", "SFO": "SF", "TAM": "TB", "NOR": "NO", "SDG": "SD", "RAM": "LAR",
+              "STL": "STL", "OAK": "OAK", "JAX": "JAX"}  # Pro Football Reference codes -> the usual ones
+
+
+def _drafted(ids: list, finish: dict, th: dict, last: int) -> dict:
+    """sleeper_id -> his real NFL draft capital (year; round, pick in the round and overall,
+    or None for all three if he went undrafted; the team that drafted him; college) and how his
+    first WINDOW seasons have gone (outcome, best finish and its season, seasons played)."""
+    teams = {g: tm for _, g, _, _, _, _, tm in _nfl_draft()}
+    num = lambda v: int(v) if str(v).isdigit() else None
+    out = {}
+    for r in ids:
+        sid, pos = r.get("sleeper_id"), r.get("position")
+        year = num(r.get("draft_year"))
+        if not sid or sid in ("NA", "") or pos not in POSITIONS or not year:
+            continue
+        gsis = r.get("gsis_id") if r.get("gsis_id") not in (None, "", "NA") else None
+        played = max(0, min(WINDOW, last - year + 1))
+        o, best, when = _outcome({"cls": year, "gsis": gsis, "pos": pos}, finish, th, last) if gsis and played else (None, None, None)
+        tm = teams.get(gsis)
+        out[sid] = {"year": year, "round": num(r.get("draft_round")), "pick": num(r.get("draft_pick")), "overall": num(r.get("draft_ovr")),
+                    "team": TEAM_CODES.get(tm, tm) if tm else None, "college": r.get("college") if r.get("college") not in (None, "", "NA") else None,
+                    "pos": pos, "seasons": played, "outcome": o, "best": best, "best_season": when}
+    return out
+
+
+def player_draft(lg, pid: str) -> dict | None:
+    """His NFL draft capital for the player page: where he went, how many at his position went
+    before him and how the market ranks him in his class now, what players drafted around
+    there have done in their first WINDOW seasons, and how his have gone."""
+    R = getattr(lg, "rookies", None) or {}
+    d = (R.get("drafted") or {}).get(pid)
+    if not d:
+        return None
+    out = dict(d)
+    cap = R.get("capital") or {}
+    c = (cap.get("positions") or {}).get(d["pos"])
+    out["odds"] = capital_odds(cap, d["pos"], d["overall"]) if d["overall"] else None
+    th = R.get("thresholds") or {}
+    out["cuts"] = {o: (th.get(o) or {}).get(d["pos"]) for o in ("elite", "starter", "flex")}
+    out["window"] = R.get("window") or WINDOW
+    if c:
+        out["curve"] = {"grid": cap["grid"], "hit": c["hit"], "elite": c["elite"], "bust": c["bust"], "n": c["n"],
+                        "from": cap.get("from"), "to": cap.get("to"), "window": cap.get("window")}
+    mates = [(s, x) for s, x in R["drafted"].items() if x["year"] == d["year"] and x["pos"] == d["pos"]]
+    if d["overall"]:
+        out["pos_pick"] = 1 + sum(1 for _, x in mates if x["overall"] and x["overall"] < d["overall"])
+    out["class_drafted"] = sum(1 for _, x in mates if x["overall"])
+    value = lambda s: (lg.values.player_value.get(s) or 0) if getattr(lg, "values", None) else 0
+    mine = value(pid)
+    valued = [s for s, _ in mates if value(s) > 0]
+    out["value_rank"] = 1 + sum(1 for s in valued if value(s) > mine) if mine > 0 else None
+    out["class_valued"] = len(valued)
+    return out
+
+
 def _curves(picks: list, n_slots: int) -> dict:
     """Per overall slot (1.01 = slot 1), smoothed across neighboring slots with a Gaussian
     kernel: hit and bust rates (complete classes) and draft-day and 3-years-later value."""
@@ -361,7 +420,7 @@ def _longevity(finish: dict, th: dict, last: int) -> dict:
     for pos in POSITIONS:
         cut = th["starter"][pos]
         starts = []
-        for season, gsis, p, _, _ in draft:
+        for season, gsis, p, *_ in draft:
             if p != pos:
                 continue
             row = [bool((f := finish.get((gsis, season + k))) and f <= cut) for k in range(LONG_YEARS)]

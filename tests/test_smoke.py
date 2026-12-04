@@ -315,6 +315,10 @@ def test_page(server, route):
     if route.startswith("#/player/"):
         assert "Game log" in dom, f"{route}: the season stats card didn't load"
         assert 'id="pl-contract"' in dom, f"{route}: no contract card"
+        assert 'class="jr-moves"' in dom or "No moves in this league" in dom, f"{route}: the history card didn't load"
+        with urllib.request.urlopen(f"{server}/api/player/{route.split('/')[-1]}", timeout=300) as r:
+            if json.loads(r.read()).get("draft"):
+                assert 'id="pl-draft"' in dom and 'id="dc-chart"' in dom, f"{route}: no draft capital card"
     for late in LATE.get(route, ()):
         assert late in dom, f"{route}: a card that loads after the page didn't render (missing '{late}')"
     assert "data-js-error" not in dom, f"{route}: JavaScript error"

@@ -535,6 +535,52 @@ def test_timing_waits_for_a_better_price_within_the_goals_limits(monkeypatch):
     assert T4["type"] is None and any("locked" in n for n in T4["notes"])
 
 
+def test_player_draft_capital(monkeypatch):
+    from types import SimpleNamespace
+    from app import rookies
+    monkeypatch.setattr(rookies, "_nfl_draft", lambda: [[2024, "g1", "RB", "Al", 40, 2, "NWE"], [2024, "g2", "RB", "Bo", 12, 1, "KAN"]])
+    row = lambda sid, gsis, year, rnd, pick, ovr, pos="RB": {"sleeper_id": sid, "gsis_id": gsis, "position": pos, "draft_year": year,
+                                                            "draft_round": rnd, "draft_pick": pick, "draft_ovr": ovr, "college": "State"}
+    ids = [row("1", "g1", "2024", "2", "8", "40"), row("2", "g2", "2024", "1", "12", "12"), row("3", "g3", "2024", "NA", "NA", "NA"),
+           row("4", "g4", "2024", "1", "1", "1", pos="QB"), row("NA", "g5", "2024", "3", "1", "65")]
+    th = rookies.thresholds(True)
+    finish = {("g1", 2024): 30, ("g1", 2025): 10, ("g2", 2024): 40}  # Al: RB10 in 2025 (elite); Bo: RB40 (bust so far)
+    D = rookies._drafted(ids, finish, th, last=2025)
+    assert set(D) == {"1", "2", "3", "4"}
+    assert D["1"] == {"year": 2024, "round": 2, "pick": 8, "overall": 40, "team": "NE", "college": "State", "pos": "RB",
+                      "seasons": 2, "outcome": "elite", "best": 10, "best_season": 2025}
+    assert D["2"]["team"] == "KC" and D["2"]["outcome"] == "bust" and D["3"]["overall"] is None and D["3"]["round"] is None  # undrafted
+    grid = rookies.CAPITAL_GRID
+    cap = {"grid": grid, "from": 2000, "to": 2023, "window": 3,
+           "positions": {"RB": {"n": 100, "hit": [50.0] * len(grid), "elite": [20.0] * len(grid), "bust": [40.0] * len(grid)}}}
+    lg = SimpleNamespace(rookies={"drafted": D, "capital": cap, "thresholds": th, "window": 3},
+                         values=SimpleNamespace(player_value={"1": 3000, "2": 1000, "3": 2000, "4": 9000}))
+    al = rookies.player_draft(lg, "1")
+    assert al["pos_pick"] == 2 and al["class_drafted"] == 2  # the 2nd RB taken (Bo went 12th); undrafted 3 and the QB don't count
+    assert al["value_rank"] == 1 and al["class_valued"] == 3  # but the most valuable 2024 RB now, undrafted ones included
+    assert al["odds"] == {"hit": 50.0, "elite": 20.0, "bust": 40.0} and al["cuts"] == {"elite": 12, "starter": 24, "flex": 36}
+    assert rookies.player_draft(lg, "3")["odds"] is None and "pos_pick" not in rookies.player_draft(lg, "3")
+    assert rookies.player_draft(lg, "99") is None and rookies.player_draft(SimpleNamespace(rookies=None), "1") is None
+
+
+def test_player_journey_stints():
+    from app import journey
+    mv = lambda kind, date, value, **kw: {"kind": kind, "date": date, "value": value, **kw}
+    moves = [mv("drafted", "2025-07-01", 1458, to="Nate", to_uid="n"),
+             mv("traded", "2025-09-23", 2522, to="Mia", to_uid="m", **{"from": "Nate", "from_uid": "n"}),
+             mv("dropped", "2026-03-01", 900, **{"from": "Mia", "from_uid": "m"}),
+             mv("claimed", "2026-03-04", 950, to="Me", to_uid="me")]
+    S = journey.stints(moves, 1200, me="me")
+    assert [(s["manager"], s["start"], s["end"]) for s in S] == [("Nate", "2025-07-01", "2025-09-23"), ("Mia", "2025-09-23", "2026-03-01"),
+                                                                 (None, "2026-03-01", "2026-03-04"), ("Me", "2026-03-04", None)]
+    assert (S[0]["value_in"], S[0]["value_out"], S[0]["how_in"], S[0]["how_out"]) == (1458, 2522, "drafted", "traded")
+    assert S[2]["how_in"] == "dropped" and S[3]["value_out"] == 1200 and [s["mine"] for s in S] == [False, False, False, True]
+    # Already on a roster when the history starts: that stretch has no start.
+    S2 = journey.stints([mv("traded", "2025-10-01", 3000, to="Mia", to_uid="m", **{"from": "Old", "from_uid": "o"})], None)
+    assert [(s["manager"], s["start"], s["end"]) for s in S2] == [("Old", None, "2025-10-01"), ("Mia", "2025-10-01", None)]
+    assert journey.stints([], 500) == []
+
+
 def test_saved_plan_tracks_done_and_stale_trades():
     from types import SimpleNamespace
     from app import plan

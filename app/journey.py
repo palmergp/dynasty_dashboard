@@ -106,14 +106,45 @@ def index(lg) -> dict:
     return lg._journeys
 
 
+def stints(moves: list[dict], value_now: float | None, me: str | None = None) -> list[dict]:
+    """Who had him, in order: one stretch per manager, and one for each time he sat on waivers
+    (manager None). Each has its start and end dates (start None: he was already there when the
+    league's history begins; end None: still going), his value when it began and ended (today's
+    for the last), and the moves that began and ended it."""
+    out, cur = [], None
+    for m in moves:
+        if cur is None and m.get("from") and m["kind"] in ("traded", "dropped"):  # on a roster before the history starts
+            cur = {"manager": m["from"], "uid": m.get("from_uid"), "start": None, "value_in": None, "how_in": None}
+        if m["kind"] != "dropped" and not m.get("to"):
+            continue
+        if cur is not None:
+            cur.update(end=m["date"], value_out=m.get("value"), how_out=m["kind"])
+            out.append(cur)
+        if m["kind"] == "dropped":
+            cur = {"manager": None, "uid": None, "start": m["date"], "value_in": m.get("value"), "how_in": "dropped"}
+        else:
+            cur = {"manager": m["to"], "uid": m.get("to_uid"), "start": m["date"], "value_in": m.get("value"), "how_in": m["kind"]}
+    if cur is not None:
+        cur.update(end=None, value_out=value_now, how_out=None)
+        out.append(cur)
+    for s in out:
+        s["mine"] = bool(me and s["uid"] == me)
+    return out
+
+
 def player(lg, pid: str) -> dict:
-    """His moves, oldest first, plus where he is now and how many teams he's been on."""
+    """His moves, oldest first, plus where he is now, how many teams he's been on, and who had
+    him when (stints), with his latest weekly value."""
     xs = index(lg).get(pid, [])
     owner = next((t for t in lg.teams.values() for a in t["players"] if a["id"] == pid), None)
     teams = []
     for m in xs:
         if m.get("to") and m["to"] not in teams:
             teams.append(m["to"])
+    series = (lg.aging["hist"]["values"].get(pid) or []) if getattr(lg, "aging", None) else []
+    last = next((v for v in reversed(series) if v is not None), None)
+    value_now = round(last) if last is not None else None
+    me = lg.me["owner_id"] if lg.me else None
     return {"moves": [{k: v for k, v in m.items() if k != "ms"} for m in xs], "now": owner["manager"] if owner else None,
-            "now_roster": owner["roster_id"] if owner else None, "managers": teams,
-            "me": lg.me["owner_id"] if lg.me else None}
+            "now_roster": owner["roster_id"] if owner else None, "managers": teams, "me": me,
+            "value_now": value_now, "stints": stints(xs, value_now, me)}

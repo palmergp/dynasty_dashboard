@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (agenda, buylow, calcfit, checks, config, counter, deadline, draftday, draftprep, drafts, feed, future, health, lineup, live, market,
-               goalplan, journey, offers, offseason, opportunity, pickhistory, pickups, pitch, plan, playerstats, rankings, recap, records, retro, rookieclass, roster, season, seasonal,
+               goalplan, journey, offers, offseason, opportunity, pickhistory, pickups, pitch, plan, playerstats, rankings, recap, records, retro, rookieclass, rookies, roster, season, seasonal,
                secondhalf, sleeper, store, suggest, target, timing, track, trade, tradetree, waivers, wrapped)
 from .config import ROOT
 from .league import League
@@ -155,11 +155,15 @@ def player(pid: str):
     lg = league()
     if pid not in lg.players_db:
         raise HTTPException(404, "No such player")
-    from .league import player_notes
+    from .league import capital_note, player_notes
     owner = next((t for t in lg.teams.values() for a in t["players"] if a["id"] == pid), None)
     a = next((x for x in owner["players"] if x["id"] == pid), None) if owner else lg.annotate(lg.player_asset(pid))
     if not owner:
         a["notes"] = player_notes(a, lg)
+    draft = rookies.player_draft(lg, pid)
+    pr = ((lg.rookies or {}).get("prospects") or {}).get(pid)
+    if draft and pr:  # the draft card says it, with more
+        a = {**a, "notes": [n for n in a.get("notes") or [] if n != capital_note(pr)]}
     A = lg.aging
     hist = A["hist"]
     series = hist["values"].get(pid) or [None] * len(hist["dates"])
@@ -168,7 +172,7 @@ def player(pid: str):
         "player": a, "owner": owner["manager"] if owner else None, "owner_rid": owner["roster_id"] if owner else None,
         "is_mine": bool(owner and lg.me and owner["roster_id"] == lg.me["roster_id"]),
         "dates": hist["dates"], "history": [round(v) if v is not None else None for v in series],
-        "outlook": a.get("age_outlook"),
+        "outlook": a.get("age_outlook"), "draft": draft,
         "curve": [{"age": age, "ratio": r["ratio"], "n": r["n"]} for age, r in sorted((A["curve"].get(a["pos"]) or {}).items())],
     })
 
@@ -763,7 +767,7 @@ def rookie_hits():
     lg = league()
     if lg.rookies is None:
         raise HTTPException(503, f"Couldn't load rookie history: {lg.rookies_error}")
-    return _memo("rookies", lg, lambda: _clean(lg.rookies))
+    return _memo("rookies", lg, lambda: _clean({k: v for k, v in lg.rookies.items() if k != "drafted"}))
 
 
 @app.get("/api/secondhalf")
