@@ -2650,7 +2650,23 @@ Object.assign(HELP, {
   ageCurve: "Typical one-year change in value at each age, compared with players at the same position and value level. Bars below zero are ages where value usually falls faster than for peers. His current age is outlined.",
 });
 const verdictBadge = o => o ? `<span class="badge ${VERDICT[o.verdict][1]}" ${tipAttr(HELP.ageOutlook)}>${VERDICT[o.verdict][0]}</span>` : "";
-const playerLink = (id, name) => `<a href="#/player/${esc(id)}">${esc(name)}</a>`;
+// Player photos: Sleeper's headshots, kept on our server (/api/headshot). A player without one
+// gets his initials instead (swapped in when the image fails to load).
+const pInitials = name => String(name || "").replace(/\b(Jr|Sr|II|III|IV|V)\.?$/i, "").split(/[\s.-]+/).filter(w => /^[A-Za-z]/.test(w)).map(w => w[0]).slice(0, 2).join("").toUpperCase();
+const headshot = (id, name, cls = "", attrs = "") => /^\d+$/.test(String(id || ""))
+  ? `<img class="hs ${cls}" src="/api/headshot/${id}" alt="" loading="lazy" decoding="async" data-i="${esc(pInitials(name))}" ${attrs}>`
+  : `<span class="hs hs-none ${cls}" aria-hidden="true" ${attrs}><i>${esc(pInitials(name))}</i></span>`;
+document.addEventListener("error", e => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.classList.contains("hs")) return;
+  const s = document.createElement("span");
+  s.className = `${img.className} hs-none`;
+  s.setAttribute("aria-hidden", "true");
+  if (img.getAttribute("style")) s.setAttribute("style", img.getAttribute("style"));
+  s.innerHTML = `<i>${esc(img.dataset.i || "")}</i>`;
+  img.replaceWith(s);
+}, true);
+const playerLink = (id, name) => `<a class="plink" href="#/player/${esc(id)}">${headshot(id, name)}${esc(name)}</a>`;
 // A name linked to the player's page when the row carries a Sleeper player id; picks, kickers
 // and defenses stay plain text.
 const pName = (x, name = x.name) => {
@@ -2702,8 +2718,8 @@ async function viewPlayer(pid) {
   state.crumb = [a.name];
   setTimeout(() => drawPlayer(P), 0);
   return `<div class="card"><div class="row spread">
-      <div><h1>${posBadge(a.pos)} ${esc(a.name)} ${verdictBadge(o)}</h1>
-        <div class="muted">${assetMeta(a)}${a.years_exp != null ? ` · year ${a.years_exp + 1}` : ""} · ${P.owner ? (P.is_mine ? "<b>your roster</b>" : `on <a href="#/team/${P.owner_rid}">${esc(P.owner)}</a>`) : "free agent"}</div></div>
+      <div class="pl-id">${headshot(a.id, a.name, "hs-lg")}<div><h1>${posBadge(a.pos)} ${esc(a.name)} ${verdictBadge(o)}</h1>
+        <div class="muted">${assetMeta(a)}${a.years_exp != null ? ` · year ${a.years_exp + 1}` : ""} · ${P.owner ? (P.is_mine ? "<b>your roster</b>" : `on <a href="#/team/${P.owner_rid}">${esc(P.owner)}</a>`) : "free agent"}</div></div></div>
       <div class="row">
         <div class="stat"><div class="k">Dynasty value</div><div class="v">${fmt(a.value)}</div></div>
         <div class="stat"><div class="k">Win-now</div><div class="v">${fmt(a.redraft)}</div></div>
@@ -4913,23 +4929,24 @@ function wrappedSlides(W) {
   const add = s => out.push({ ms: 6500, ...s });
   const g = W.games, P = W.players, K = W.pickups, T = W.trades, L = W.lineups, D = W.draft;
   const me = W.standings.find(t => t.user_id === W.me);
+  const pic = p => headshot(p.player_id || p.id, p.name);  // a small photo before a name in a slide's text
   add({ fx: "field", kicker: esc(W.league || "Your league"), big: String(W.season), sub: `Wrapped${so}`, extra: `${W.n_teams} teams. ${W.weeks} weeks. ${W.totals.games} games.<br>Here's how it went.`, ms: 5000 });
   add({ fx: "points", kicker: "Together, the league scored", count: { to: W.totals.points, f: v => fmt(v) }, sub: "points", extra: `About ${num1(W.totals.points / Math.max(W.totals.games * 2, 1))} per team, per week.` });
-  if (P.top[0]) add({ fx: "spot", kicker: "No one was started for more points than", big: esc(P.top[0].name), text: true, sub: `${num1(P.top[0].points)} points`,
-    extra: `Then ${P.top.slice(1, 3).map(p => `${esc(p.name)} (${num1(p.points)})`).join(" and ")}.` });
-  if (P.best_games[0]) { const b = P.best_games[0]; add({ fx: "fire", theme: ["#3b0a0a", "#c2410c"], kicker: "The best single game of the season", count: { to: b.points, f: num2 }, sub: `points from ${esc(b.name)}`, extra: `Week ${b.week}, for ${esc(b.manager)}.` }); }
+  if (P.top[0]) add({ fx: "spot", photo: P.top[0], kicker: "No one was started for more points than", big: esc(P.top[0].name), text: true, sub: `${num1(P.top[0].points)} points`,
+    extra: `Then ${P.top.slice(1, 3).map(p => `${pic(p)}${esc(p.name)} (${num1(p.points)})`).join(" and ")}.` });
+  if (P.best_games[0]) { const b = P.best_games[0]; add({ fx: "fire", photo: b, theme: ["#3b0a0a", "#c2410c"], kicker: "The best single game of the season", count: { to: b.points, f: num2 }, sub: `points from ${esc(b.name)}`, extra: `Week ${b.week}, for ${esc(b.manager)}.` }); }
   if (g.high[0]) { const x = g.high[0]; add({ fx: "fireworks", kicker: "The highest score of the year", count: { to: x.points, f: num2 }, sub: `${esc(x.manager)}, week ${x.week}`, extra: `${esc(x.opp)} put up ${num2(x.opp_points)} and never stood a chance.` }); }
   if (g.blowouts[0]) { const x = g.blowouts[0]; add({ fx: "blowout", bigFx: "wr-slam", shake: true, kicker: "The biggest blowout", count: { to: x.margin, f: num2 }, sub: "points of daylight", extra: `${esc(x.manager)} ${num2(x.points)}, ${esc(x.opp)} ${num2(x.opp_points)}. Week ${x.week}.` }); }
   if (g.close[0]) { const x = g.close[0]; add({ fx: "ekg", bigFx: "wr-beat", theme: ["#2a0612", "#9f1239"], kicker: "And the closest call", count: { to: x.margin, f: num2 }, sub: "points", extra: `${esc(x.manager)} edged ${esc(x.opp)} ${num2(x.points)} to ${num2(x.opp_points)} in week ${x.week}${x.playoffs ? ", in the playoffs" : ""}.` }); }
   add({ fx: "waivers", kicker: "The waiver wire was busy", count: { to: W.totals.pickups, f: v => fmt(v) }, sub: "pickups", extra: `$${fmt(W.totals.faab)} of FAAB spent.${K.most_active ? ` ${esc(K.most_active.manager)} made the most moves (${K.most_active.n}).` : ""}` });
-  if (K.bids[0]) { const b = K.bids[0]; add({ fx: "money", theme: ["#052e16", "#166534"], kicker: "The biggest bid", count: { to: b.bid, f: v => "$" + fmt(v) }, sub: `${esc(b.manager)} on ${esc(b.name)}`, extra: b.points >= 50 ? `It paid off: ${num1(b.points)} points in their lineup.` : `What it bought: ${num1(b.points)} points in their lineup.` }); }
-  if (K.best[0]) { const b = K.best[0]; add({ fx: "sparkle", shine: true, theme: ["#1e0b3b", "#6d28d9"], kicker: "The pickup of the year", big: esc(b.name), text: true, sub: `${num1(b.points)} points for ${esc(b.manager)}`, extra: `${b.bid ? `Cost: $${b.bid}.` : "Cost: nothing. Free agent."} ${b.week ? `Picked up in week ${b.week}.` : "Picked up in the offseason."}` }); }
+  if (K.bids[0]) { const b = K.bids[0]; add({ fx: "money", photo: b, theme: ["#052e16", "#166534"], kicker: "The biggest bid", count: { to: b.bid, f: v => "$" + fmt(v) }, sub: `${esc(b.manager)} on ${esc(b.name)}`, extra: b.points >= 50 ? `It paid off: ${num1(b.points)} points in their lineup.` : `What it bought: ${num1(b.points)} points in their lineup.` }); }
+  if (K.best[0]) { const b = K.best[0]; add({ fx: "sparkle", photo: b, shine: true, theme: ["#1e0b3b", "#6d28d9"], kicker: "The pickup of the year", big: esc(b.name), text: true, sub: `${num1(b.points)} points for ${esc(b.manager)}`, extra: `${b.bid ? `Cost: $${b.bid}.` : "Cost: nothing. Free agent."} ${b.week ? `Picked up in week ${b.week}.` : "Picked up in the offseason."}` }); }
   if (T.list.length) add({ fx: "ticker", kicker: "Deals were made", count: { to: T.list.length, f: v => fmt(v) }, sub: T.list.length === 1 ? "trade" : "trades", extra: T.most_active ? (T.most_active.tied > 1 ? `${T.most_active.tied} managers tied for the most, with ${T.most_active.n} each.` : `${esc(T.most_active.manager)} was the busiest dealer, with ${T.most_active.n}.`) : "" });
   if (T.fleece) { const f = T.fleece; add({ fx: "sheep", theme: ["#0c2a3a", "#0e7490"], kicker: "The fleece of the year", big: esc(f.winner), text: true, sub: `won the deal by ${fmt(f.gap)} in value (${num1(f.pct)}%)`, ms: 8000,
-    extra: f.sides.map(s => `<div class="wr-side"><b>${esc(s.manager)}</b> got ${s.received.map(a => esc(a.name)).join(", ") || "nothing"}</div>`).join("") + '<div class="wr-note">By total return: points scored plus value kept or cashed out</div>' }); }
-  if (D && D.first) add({ fx: "flash", theme: ["#0b0b12", "#3f3f46"], kicker: esc(D.label), big: esc(D.first.name), text: true, sub: `went first overall, to ${esc(D.first.manager)}`,
-    extra: [D.steals[0] && D.steals[0].change > 0 ? `Steal: ${esc(D.steals[0].name)} at #${D.steals[0].pick_no}, up ${fmt(D.steals[0].change)}.` : "",
-      D.busts[0] && D.busts[0].change < 0 ? `Ouch: ${esc(D.busts[0].name)} at #${D.busts[0].pick_no}, down ${fmt(-D.busts[0].change)}.` : ""].filter(Boolean).join("<br>") });
+    extra: f.sides.map(s => `<div class="wr-side"><b>${esc(s.manager)}</b> got ${s.received.map(a => `${a.kind === "player" ? pic(a) : ""}${esc(a.name)}`).join(", ") || "nothing"}</div>`).join("") + '<div class="wr-note">By total return: points scored plus value kept or cashed out</div>' }); }
+  if (D && D.first) add({ fx: "flash", photo: D.first, theme: ["#0b0b12", "#3f3f46"], kicker: esc(D.label), big: esc(D.first.name), text: true, sub: `went first overall, to ${esc(D.first.manager)}`,
+    extra: [D.steals[0] && D.steals[0].change > 0 ? `Steal: ${pic(D.steals[0])}${esc(D.steals[0].name)} at #${D.steals[0].pick_no}, up ${fmt(D.steals[0].change)}.` : "",
+      D.busts[0] && D.busts[0].change < 0 ? `Ouch: ${pic(D.busts[0])}${esc(D.busts[0].name)} at #${D.busts[0].pick_no}, down ${fmt(-D.busts[0].change)}.` : ""].filter(Boolean).join("<br>") });
   if (W.luck.lucky && W.luck.unlucky) add({ fx: "clover", theme: ["#022c22", "#047857"], kicker: "Lady luck had favorites", big: esc(W.luck.lucky.manager), text: true, sub: `won ${num1(W.luck.lucky.luck)} more games than their scores deserved`,
     extra: `${esc(W.luck.unlucky.manager)} got the opposite: ${num1(-W.luck.unlucky.luck)} wins short of their all-play pace.` });
   if (L.most_bench) add({ fx: "rain", theme: ["#0b1120", "#334155"], kicker: "Set it and regret it", count: { to: L.most_bench.bench_pts, f: num1 }, sub: `points left on ${esc(L.most_bench.manager)}'s bench`,
@@ -4938,7 +4955,7 @@ function wrappedSlides(W) {
     const mvp = P.mvp.find(m => m.user_id === W.me), pk = K.best.find(p => p.user_id === W.me);
     add({ fx: "field", kicker: "Now, about you", big: `#${me.rank}`, sub: `${me.w}-${me.l}${me.t ? "-" + me.t : ""} · ${num1(me.pf)} points (#${me.pf_rank} in the league)`,
       extra: me.luck <= -1 ? `The schedule wasn't kind: ${num1(-me.luck)} fewer wins than your scores earned.` : me.luck >= 1 ? `Luck was on your side: ${num1(me.luck)} more wins than your scores earned.` : "Your record matched your scores." });
-    if (mvp) add({ fx: "sun", shine: true, kicker: "Your MVP", big: esc(mvp.name), text: true, sub: `${num1(mvp.points)} points in ${mvp.starts} starts`, extra: pk ? `Best pickup: ${esc(pk.name)}, ${num1(pk.points)} points${pk.bid ? ` for $${pk.bid}` : " for free"}.` : "" });
+    if (mvp) add({ fx: "sun", photo: mvp, shine: true, kicker: "Your MVP", big: esc(mvp.name), text: true, sub: `${num1(mvp.points)} points in ${mvp.starts} starts`, extra: pk ? `Best pickup: ${pic(pk)}${esc(pk.name)}, ${num1(pk.points)} points${pk.bid ? ` for $${pk.bid}` : " for free"}.` : "" });
     add({ fx: "play", theme: ["#0d1f17", "#1f4d36"], kicker: "Your lineups", count: { to: me.coach_pct || 0, f: v => num1(v) + "%" }, sub: "of your best possible lineup, started",
       extra: me.lineup_losses.length ? `${me.lineup_losses.length} loss${me.lineup_losses.length === 1 ? "" : "es"} your best lineup would have won. ${num1(me.bench_pts)} points on the bench.` : "Not one loss your bench could have saved." });
   }
@@ -4998,6 +5015,7 @@ function playWrapped(W) {
     fx.innerHTML = !calm && WR_FX[s.fx] ? WR_FX[s.fx](W, s, delay) : "";
     body.innerHTML = `<div class="wr-in ${s.end ? "wr-end" : ""} ${s.shake && !calm ? "wr-shake" : ""}" style="--sd:${delay + 0.4}s">
       <div class="wr-kicker wr-a" style="--d:0s">${s.kicker}</div>
+      ${s.photo ? headshot(s.photo.player_id || s.photo.id, s.photo.name, "wr-photo wr-a", `style="--d:${Math.max(0, delay - 0.25).toFixed(2)}s"`) : ""}
       <div class="wr-big ${s.text ? "wr-text" : ""} wr-a ${s.reveal ? "wr-pop" : ""} ${s.bigFx || ""}" style="--d:${delay}s">${s.count ? s.count.f(0) : s.shine ? `<span class="wr-shine">${s.big}</span>` : s.big}</div>
       ${s.sub ? `<div class="wr-sub wr-a" style="--d:${delay + 0.6}s">${s.sub}</div>` : ""}
       ${s.extra ? `<div class="wr-extra wr-a" style="--d:${delay + 1.2}s">${s.extra}</div>` : ""}</div>`;

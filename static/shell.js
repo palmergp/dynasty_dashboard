@@ -441,9 +441,9 @@ function saveRecent(o) {
 function optHTML(o, i) {
   let lead = "", meta = "", main = esc(o.label);
   if (o.kind === "player") {
-    lead = posBadge(o.pos);
+    lead = headshot(o.id || String(o.href || "").split("/").pop(), o.label, "hs-sr");
     meta = `${o.nfl ? esc(o.nfl) + " · " : ""}${o.mine ? "your roster" : o.owner ? esc(o.owner) : "free agent"}`;
-    return `<div class="sr-opt" role="option" id="sr-o${i}" data-i="${i}">${lead}<span class="sr-main"><b>${main}</b> <span class="muted">${meta}</span></span><span class="sr-val">${fmt(o.value)}</span></div>`;
+    return `<div class="sr-opt" role="option" id="sr-o${i}" data-i="${i}">${lead}<span class="sr-main">${posBadge(o.pos)} <b>${main}</b> <span class="muted">${meta}</span></span><span class="sr-val">${fmt(o.value)}</span></div>`;
   }
   if (o.kind === "manager") lead = `<span class="sr-ico">${svgIcon("players")}</span>`;
   else if (o.kind === "pick") lead = posBadge("PICK");
@@ -581,7 +581,7 @@ function pcardHTML(C) {
         <td class="num">${s.gp}</td><td class="num">${s.pts.toFixed(1)}</td><td class="num">${s.ppg.toFixed(1)}</td><td class="num pc-rk${s.pts_rank <= 12 ? " top" : ""}">${rk(s.pts_rank)}</td></tr>
        ${s.line ? `<tr class="pc-sline"><td colspan="5">${esc(s.line)}</td></tr>` : ""}`
     : `<tr class="off"><td><b>${s.season}</b></td><td colspan="4">${s.in_progress ? "Hasn't played yet" : "Didn't play"}</td></tr>`).join("");
-  return `<div class="pc-head">${posBadge(C.pos)}<div class="pc-id"><div class="pc-name">${esc(C.name)}</div><div class="pc-meta">${meta}</div></div>
+  return `<div class="pc-head">${headshot(C.id || pcard.pid, C.name, "hs-pc")}<div class="pc-id"><div class="pc-name">${posBadge(C.pos)} ${esc(C.name)}</div><div class="pc-meta">${meta}</div></div>
       <div class="pc-val"><b>${fmt(C.value)}</b><span>value</span></div></div>
     <div class="pc-own">${where}${C.injury ? ` · <span class="delta-neg">${esc(C.injury)}</span>` : ""}${C.contract ? ` · ${esc(C.contract)}` : ""}</div>
     ${weeks ? `<div class="pc-sec"><div class="pc-h">Last ${C.recent.length} weeks · ${C.season}</div><ul class="pc-weeks">${weeks}</ul></div>` : ""}

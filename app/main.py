@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (agenda, buylow, calcfit, checks, config, counter, deadline, draftday, draftprep, drafts, feed, future, health, lineup, live, market,
-               goalplan, journey, offers, offseason, opportunity, pickhistory, pickups, pitch, plan, playerstats, rankings, recap, records, retro, rookieclass, rookies, roster, season, seasonal,
+               goalplan, headshots, journey, offers, offseason, opportunity, pickhistory, pickups, pitch, plan, playerstats, rankings, recap, records, retro, rookieclass, rookies, roster, season, seasonal,
                secondhalf, sleeper, store, suggest, target, timing, track, trade, tradetree, waivers, wrapped)
 from .config import ROOT
 from .league import League
@@ -185,6 +185,16 @@ def _contract(lg, pid: str, a: dict) -> dict | None:
         return None
     o = lg.opportunity["players"].get(pid) or {}
     return opportunity.contract_view(c, lg.season, a.get("years_exp"), o.get("contract"))
+
+
+@app.get("/api/headshot/{pid}")
+def headshot(pid: str):
+    """A player's photo (Sleeper's headshot, kept on this server). 404 when he has none; pages
+    show his initials then."""
+    f = headshots.path(pid)
+    if not f:
+        raise HTTPException(404, "No photo", headers={"Cache-Control": "public, max-age=86400"})
+    return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
 
 
 @app.get("/api/player/{pid}/history")

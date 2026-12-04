@@ -535,6 +535,36 @@ def test_timing_waits_for_a_better_price_within_the_goals_limits(monkeypatch):
     assert T4["type"] is None and any("locked" in n for n in T4["notes"])
 
 
+def test_headshots_are_kept_on_disk_and_missing_ones_remembered(tmp_path, monkeypatch):
+    import os
+    import time
+    from types import SimpleNamespace
+    import httpx
+    from app import headshots
+    monkeypatch.setattr(headshots, "DIR", tmp_path / "headshots")
+    calls = []
+
+    def get(url, status=200, ctype="image/jpeg", body=b"JPEGDATA"):
+        calls.append(url)
+        return SimpleNamespace(status_code=status, headers={"content-type": ctype}, content=body)
+
+    f = headshots.path("4881", get=get)
+    assert f and f.read_bytes() == b"JPEGDATA" and calls == ["https://sleepercdn.com/content/nfl/players/thumb/4881.jpg"]
+    assert headshots.path("4881", get=get) == f and len(calls) == 1  # served from disk after that
+    # No photo at Sleeper (403): none, and not asked again for a while.
+    miss = lambda url: get(url, status=403, ctype="text/html", body=b"<html>")
+    assert headshots.path("123", get=miss) is None and headshots.path("123", get=miss) is None and len(calls) == 2
+    # An old photo is refreshed; if Sleeper can't be reached, the old one still serves.
+    old = time.time() - headshots.REFRESH - 10
+    os.utime(f, (old, old))
+
+    def down(url):
+        raise httpx.ConnectError("offline")
+    assert headshots.path("4881", get=down) == f and f.read_bytes() == b"JPEGDATA"
+    assert headshots.path("4881", get=lambda url: get(url, body=b"NEWPHOTO")).read_bytes() == b"NEWPHOTO"
+    assert headshots.path("../etc", get=get) is None and headshots.path("DEF", get=get) is None  # only player ids
+
+
 def test_player_draft_capital(monkeypatch):
     from types import SimpleNamespace
     from app import rookies

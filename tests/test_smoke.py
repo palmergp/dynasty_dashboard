@@ -115,6 +115,19 @@ def test_player_card(server):
     assert [s["season"] for s in out["seasons"]] == sorted((s["season"] for s in out["seasons"]), reverse=True)
 
 
+def test_headshot(server):
+    """A player's photo comes from our server (fetched from Sleeper once, then kept); bad ids 404."""
+    with urllib.request.urlopen(f"{server}/api/players", timeout=600) as r:
+        pid = json.loads(r.read())[0]["id"]
+    try:
+        with urllib.request.urlopen(f"{server}/api/headshot/{pid}", timeout=60) as r:
+            assert r.headers["Content-Type"] == "image/jpeg" and len(r.read()) > 1000
+    except urllib.error.HTTPError as e:  # no photo at Sleeper (or offline with none kept): pages show initials
+        assert e.code == 404
+    with pytest.raises(urllib.error.HTTPError):
+        urllib.request.urlopen(f"{server}/api/headshot/not-a-player", timeout=60)
+
+
 def test_todo_ticks(server):
     def post(done):
         req = urllib.request.Request(f"{server}/api/todo", data=json.dumps({"id": "smoke:test", "done": done}).encode(),
