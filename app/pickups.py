@@ -18,6 +18,14 @@ Bids: the median winning bid on the 8 past claims (last two seasons) closest in 
 projected starting QB is bid instead from past claims on QBs who were projected to start
 the week of the claim or the next: superflex managers pay for those even when the value
 sources price them at nothing (here: a median of $21, and up to $100+).
+
+Last week's top scorers (hot): every player's points in the last completed week, in league
+scoring, for the free agents who scored most (HOT_MIN+). A starter-level week (top 24 at
+RB/WR, top 12 at TE, QB by the league's QB count, as in the rookie hit rates) is flagged, and
+such a player is bid from this season's claims on players coming off a starter-level week
+(when there are MIN_HOT_CLAIMS of them): managers pay for a big game even when the value
+sources haven't moved yet. Also listed: players from that week who've been claimed or picked
+up since their game, by whom and for how much.
 """
 from __future__ import annotations
 
@@ -25,7 +33,10 @@ import math
 import statistics
 from collections import defaultdict
 
-from . import lineup
+import datetime as dt
+
+from . import journey, lineup, rookies
+from .live import stat_line
 from .opportunity import STARTERS
 from .trade import _roster_limit, context_value
 
@@ -36,6 +47,12 @@ RISE_PCT = 0.25        # "rising" free agents: FantasyCalc value up this much ov
 RISE_MIN = 400         # ...from at least this (below it the trends are noise)
 RISE_BREAKOUT = 40     # ...or a growing role with at least this breakout score
 PAST_TTL = 30 * 86400  # past weeks' projections don't change
+HOT_N = 12             # last week's top free-agent scorers listed
+HOT_CLAIMED = 6        # ...and players from that week claimed since
+HOT_MIN = 5.0          # points: a quieter week isn't news
+HOT_FRESH = 8          # days after the week's last game that it's still the week to act on
+MIN_HOT_CLAIMS = 5     # past claims after a starter-level week needed to bid from them
+POS = ("QB", "RB", "WR", "TE")
 
 
 def pickup_score(a: dict, team: dict) -> float:
@@ -125,7 +142,68 @@ def rising(avail: list[dict], n: int = 5) -> list[dict]:
     return out
 
 
-def suggest(lg, waiver_report: dict) -> dict:
+def hot(lg, S: dict, pickups: list[dict], bid_of, left: int, today: dt.date | None = None) -> dict | None:
+    """The last completed week's top scorers who are free agents now, with a bid, and the ones
+    from that week claimed since. S: playerstats.build() for the current season. bid_of(asset):
+    the usual value-based bid."""
+    weeks = (S or {}).get("weeks") or []
+    if not weeks:
+        return None
+    w, today = weeks[-1], today or dt.date.today()
+    cut = rookies.thresholds(lg.superflex)["starter"]
+    sc = lg.info.get("scoring_settings") or {}
+    owner = {a["id"]: t for t in lg.teams.values() for a in t["players"]}
+    last_game = max((r.get("date") for r in S["rows"][w].values() if r.get("date")), default=None)
+
+    def week_before(pid, day):
+        """His last completed week whose game was before day."""
+        xs = [k for k in weeks if pid in S["pts"][k] and (S["rows"][k][pid].get("date") or "") < day]
+        return xs[-1] if xs else None
+
+    # What this league pays for a player right after a starter-level week.
+    hot_bids = []
+    for c in pickups:
+        if c["type"] != "claim" or c["season"] != S["season"] or c["pos"] not in cut:
+            continue
+        k = week_before(c["player_id"], c["date"])
+        if k is not None and S["rank"][k].get(c["player_id"], 999) <= cut[c["pos"]]:
+            hot_bids.append(c["bid"])
+    hot_bid = _bid_range(hot_bids, left, basis="hot") if len(hot_bids) >= MIN_HOT_CLAIMS else None
+
+    moves = journey.index(lg)
+    free, claimed = [], []
+    for pid, p in sorted(S["pts"][w].items(), key=lambda kv: -kv[1]):
+        if p < HOT_MIN or (len(free) >= HOT_N and len(claimed) >= HOT_CLAIMED):
+            break
+        info = lg.players_db.get(pid) or {}
+        pos = info.get("position")
+        if pos not in POS:
+            continue
+        r, pr = S["rows"][w][pid], S["proj"][w].get(pid)
+        st, rank = r["stats"], S["rank"][w].get(pid)
+        gp = S["tot"].get(pid, (0.0, 0))
+        row = {"id": pid, "name": info.get("full_name") or pid, "pos": pos, "team": r.get("team"), "opp": r.get("opp"), "date": r.get("date"),
+               "pts": round(p, 1), "rank": rank, "big": rank is not None and rank <= cut[pos],
+               "proj": round(lineup.score(pr["stats"], sc), 1) if pr and pr.get("stats") else None, "line": stat_line(pos, st),
+               "snap_pct": round(100 * st.get("off_snp", 0) / st["tm_off_snp"]) if st.get("tm_off_snp") else None,
+               "recent": [round(S["pts"][k][pid], 1) if pid in S["pts"][k] else None for k in weeks[-4:-1]],
+               "ppg": round(gp[0] / gp[1], 1) if gp[1] else None, "games": gp[1]}
+        t = owner.get(pid)
+        if t is None:
+            if len(free) < HOT_N:
+                a = lg.annotate(lg.player_asset(pid))
+                free.append({**row, "value": round(a["value"]), "age": a.get("age"),
+                             "bid": hot_bid if row["big"] and hot_bid else bid_of(a)})
+        elif len(claimed) < HOT_CLAIMED:
+            mv = next((m for m in reversed(moves.get(pid, [])) if m["kind"] in ("claimed", "added") and m["date"] >= (r.get("date") or "9")), None)
+            if mv:
+                claimed.append({**row, "manager": t["manager"], "mine": t is lg.me, "how": mv["kind"], "bid": mv.get("bid"), "on": mv["date"]})
+    fresh = bool(last_game) and (today - dt.date.fromisoformat(last_game)).days <= HOT_FRESH
+    return {"season": S["season"], "week": w, "last_game": last_game, "fresh": fresh, "cuts": cut, "players": free, "claimed": claimed,
+            "hot_bid": hot_bid}
+
+
+def suggest(lg, waiver_report: dict, stats: dict | None = None) -> dict:
     me = lg.me
     rostered = {a["id"] for t in lg.teams.values() for a in t["players"]}
     P = lg.opportunity["players"]
@@ -190,7 +268,12 @@ def suggest(lg, waiver_report: dict) -> dict:
         out.append({**r, "drop": drop, "gain": round(gain), "taxi_ok": taxi_ok, "why": why})
         if len(out) >= 12:
             break
-    return {"budget": budget, "faab_left": left, "roster_limit": limit, "active": len(active),
+    try:
+        H = hot(lg, stats, waiver_report.get("pickups", []), lambda a: _bid(a["value"], claims, left), left) if stats else None
+    except Exception as e:  # stats are a bonus; never block the page on them
+        print(f"last week's free agents failed: {e}")
+        H = None
+    return {"budget": budget, "faab_left": left, "roster_limit": limit, "active": len(active), "hot": H,
             "open_spots": open_spots, "open_taxi": open_taxi, "taxi_years": taxi_years,
             "drops": drops[:6], "suggestions": out, "rising": rising(avail), "available": avail[:300],
             "n_claims": len(claims), "proj_week": week, "qb_claims": sorted(qb_claims, key=lambda c: -c["bid"]), "weeks": lg.opportunity.get("weeks"), "role_season": lg.opportunity.get("role_season")}

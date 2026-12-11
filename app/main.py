@@ -610,7 +610,15 @@ def pickup_report():
     if not lg.me:
         raise HTTPException(400, "Your username wasn't found in the league; check Settings.")
     w = _memo("waivers", lg, lambda: _clean(waivers.analyze(lg)))
-    out = _memo("pickups", lg, lambda: _clean(pickups.suggest(lg, w)))
+
+    def build():
+        try:  # last week's box scores, for the free agents who just scored big
+            S = _memo("season-stats", lg, lambda: playerstats.build(lg, playerstats.stats_season(lg)))
+        except Exception as e:
+            print(f"season stats failed: {e}")
+            S = None
+        return _clean(pickups.suggest(lg, w, S if S and S["season"] == lg.season else None))
+    out = _memo("pickups", lg, build)
     return {**out, "error": lg.opportunity_error}
 
 

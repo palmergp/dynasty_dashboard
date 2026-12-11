@@ -363,6 +363,17 @@ async function homeTodo(me, feedP) {
       title: inj ? `${inj} injury update${inj === 1 ? "" : "s"} on your roster` : `${F.items.length} change${F.items.length === 1 ? "" : "s"} around your team and the league`,
       text: dot(parts.join(", ")), scroll: "#dash-feed", cta: "Review" });
   }
+  const H = W && W.hot;
+  if (H && H.fresh) {
+    const big = H.players.filter(p => p.big);
+    if (big.length) {
+      const p = big[0];
+      items.push({ id: `hot:${H.season}:${H.week}:${p.id}`, pri: 66, tone: "warn", kicker: `Free agents · week ${H.week}`,
+        title: `${p.name} scored ${(+p.pts).toFixed(1)} and is still a free agent`,
+        text: `${p.pos}${p.rank} in week ${H.week}${p.proj != null ? ` (projected ${(+p.proj).toFixed(1)})` : ""}: ${p.line}. Bid about $${p.bid.mid} ($${p.bid.lo}–$${p.bid.hi}).${big.length > 1 ? ` ${big.length - 1} more free agent${big.length === 2 ? "" : "s"} had a starter-level week.` : ""}`,
+        href: "#/pickups", cta: "Free agents" });
+    }
+  }
   if (W && (W.suggestions || []).length) {
     const s = W.suggestions[0], a = s.asset;
     items.push({ id: `fa:${wk}:${a.id}`, pri: 60, tone: "info", kicker: "Free agents",
@@ -2098,13 +2109,43 @@ async function breakoutsData() {
 state.wire = { pos: "", q: "" };
 // Value cell; marks values estimated for projected starters no value source has priced yet.
 const wireValCell = a => `<td class="num" data-sort="${a.value}">${fmt(a.value)}${a.est ? ` <span class="badge" ${tipAttr(`Estimated: ${a.est.market ? `his value sources still price him as a backup (${fmt(a.est.market)})` : "no value source has priced him yet"}. Projected to start in week ${a.proj.week} (${a.proj.pts} pts), so he's valued like the cheaper of the ${a.est.n} starting ${a.pos}s projected closest to him.`)}>est.</span>` : ""}</td>`;
-const bidCell = b => `<td class="num" data-sort="${b.mid}"${b.basis === "qb_starters" ? ` ${tipAttr(`Starting QB: bid from this league's ${b.n} past winning claims on QBs projected to start, not from his value. Median $${b.mid}, middle half $${b.lo}–$${b.hi}. Highest: ${b.top.join(", ")}.`)}` : ""}><b>$${b.mid}</b><div class="muted small">$${b.lo}–$${b.hi}${b.basis === "qb_starters" ? " · QB" : ""}</div></td>`;
+const bidCell = b => `<td class="num" data-sort="${b.mid}"${b.basis === "qb_starters" ? ` ${tipAttr(`Starting QB: bid from this league's ${b.n} past winning claims on QBs projected to start, not from his value. Median $${b.mid}, middle half $${b.lo}–$${b.hi}. Highest: ${b.top.join(", ")}.`)}`
+  : b.basis === "hot" ? ` ${tipAttr(`Coming off a starter-level week: bid from this league's ${b.n} claims this season on players right after one, not from his value (the value sources are slow to react). Median $${b.mid}, middle half $${b.lo}–$${b.hi}.`)}` : ""}><b>$${b.mid}</b><div class="muted small">$${b.lo}–$${b.hi}${b.basis === "qb_starters" ? " · QB" : b.basis === "hot" ? " · big week" : ""}</div></td>`;
+// Last week's top scorers among free agents (and the ones claimed since).
+state.hotPos = state.hotPos || "";
+const HOT_HELP = "Every player's points last week in your league's scoring, for the players who are free agents right now, most first. A starter-level week (top 24 at RB/WR, top 12 at TE, QBs by your league's QB count) is marked; those players' bids come from what this league has paid this season for a player right after one. Proj is Sleeper's projection for that week, so a big gap means it came out of nowhere. Last 3: his points the three weeks before (– = didn't play). Claimed since: players from that week who've already been picked up.";
+function hotCard(H, season) {
+  if (!H || !H.fresh || !(H.players.length || H.claimed.length)) return "";
+  const pos = state.hotPos, rows = H.players.filter(p => !pos || p.pos === pos);
+  const rank = p => p.rank ? `<span class="badge ${p.big ? "acc-Likely" : "res-even"}" ${p.big ? tipAttr(`A starter-level week: top ${H.cuts[p.pos]} at ${p.pos}.`) : ""}>${esc(p.pos)}${p.rank}</span>` : "";
+  const recent = p => p.recent.map(v => v == null ? "–" : (+v).toFixed(1)).join(" · ");
+  const when = d => d ? shortDate(d) : "";
+  return `<div class="card" id="fa-hot"><div class="row spread"><h2>${hint(`Last week's top scorers on waivers · week ${H.week}`, HOT_HELP)}</h2>
+      <div class="row" role="group" aria-label="Position">${["", "QB", "RB", "WR", "TE"].map(k => `<button class="chip ${k === pos ? "on" : ""}" data-hot-pos="${k}" aria-pressed="${k === pos}">${k || "All"}</button>`).join("")}</div></div>
+    ${rows.length ? `<div class="scroll"><table data-nosort><thead><tr><th>Player</th><th class="num">Points</th><th class="num">Finish</th><th class="num">Proj</th><th>His game</th>
+        <th class="num">${hint("Snaps", HELP.snaps)}</th><th class="num">Last 3</th><th class="num">Value</th><th class="num">${hint("Bid", HELP.bid)}</th></tr></thead>
+      <tbody>${rows.map(p => `<tr><td>${posBadge(p.pos)} ${pName(p)} <span class="muted small">${esc(p.team || "")}${p.opp ? ` vs ${esc(p.opp)}` : ""}</span></td>
+        <td class="num"><b>${(+p.pts).toFixed(1)}</b></td><td class="num">${rank(p)}</td><td class="num muted">${p.proj != null ? (+p.proj).toFixed(1) : "–"}</td>
+        <td class="small">${esc(p.line || "")}</td><td class="num">${p.snap_pct != null ? `${p.snap_pct}%` : "–"}</td>
+        <td class="num small muted">${recent(p)}</td><td class="num">${fmt(p.value)}</td>${bidCell(p.bid)}</tr>`).join("")}</tbody></table></div>`
+      : `<p class="muted">No ${pos ? `${pos}s` : "free agents"} scored ${pos ? "much" : "5+ points"} in week ${H.week}.</p>`}
+    ${H.claimed.length ? `<p class="small" style="margin-top:8px"><b>Claimed since:</b> ${H.claimed.map(c => `${posBadge(c.pos)} ${pName(c)} <span class="muted">(${(+c.pts).toFixed(1)}, ${esc(c.pos)}${c.rank})</span> by ${c.mine ? "<b>you</b>" : esc(c.manager)}${c.how === "claimed" && c.bid != null ? ` for $${c.bid}` : c.how === "added" ? " as a free agent" : ""}, ${when(c.on)}`).join(" · ")}</p>` : ""}
+    ${H.hot_bid ? `<p class="muted small">Bids marked "big week" come from this season's ${H.hot_bid.n} claims on players right after a starter-level week: median $${H.hot_bid.mid}, middle half $${H.hot_bid.lo}–$${H.hot_bid.hi}. Points in your league's scoring.</p>` : `<p class="muted small">Points in your league's scoring.</p>`}
+  </div>`;
+}
+function wireHot(H, season) {
+  $$("[data-hot-pos]").forEach(b => b.onclick = () => {
+    state.hotPos = b.dataset.hotPos;
+    const host = $("#fa-hot");
+    if (host) { host.outerHTML = hotCard(H, season); wireHot(H, season); }
+  });
+}
 // Signal chips, led by a "Starts" chip for projected starters.
 const wireSigs = a => (a.proj ? `<span class="badge tag sig" ${tipAttr(`Projected to start for ${a.nfl_team} in week ${a.proj.week}: ${a.proj.pts} pts (Sleeper's projection in your league's scoring).`)}>Starts wk ${a.proj.week}</span> ` : "") + sigChips(a);
 async function viewPickups() {
   const [W, ov] = await Promise.all([pickupsData(), overview()]);
   const season = ov.league.season;
-  setTimeout(() => wirePickups(W, season), 0);
+  setTimeout(() => { wirePickups(W, season); wireHot(W.hot, season); }, 0);
   const dropTxt = s => s.taxi_ok ? '<span class="pos-good">Taxi slot open</span>' : s.drop ? `${posBadge(s.drop.asset.pos)} ${esc(s.drop.asset.name)} <span class="muted small">${fmt(s.drop.score)}</span>` : '<span class="pos-good">Open roster spot</span>';
   return `${W.error ? `<div class="warnbox">Usage/contract data failed to load (${esc(W.error)}); suggestions use values only.</div>` : ""}
   <div class="card"><h1>Free agents</h1>
@@ -2117,6 +2158,7 @@ async function viewPickups() {
       <div class="tile"><div class="k">${hint("FAAB left", HELP.faab)}</div><div class="v">$${W.faab_left}</div><div class="d muted">of $${W.budget}</div></div>
       <div class="tile"><div class="k">Past claims used for bids</div><div class="v">${W.n_claims}</div><div class="d muted">winning claims, last 2 seasons</div></div>
     </div></div>
+  ${hotCard(W.hot, season)}
   <div class="card"><h2>Suggested adds for you</h2>
     <div class="scroll"><table id="wire-sugg">
       <thead><tr><th></th><th>Player</th><th class="num">Value</th><th class="num">${hint("Breakout", HELP.breakout)}</th><th class="num">${hint("Pickup score", HELP.pickupScore)}</th>

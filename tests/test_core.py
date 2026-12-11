@@ -535,6 +535,38 @@ def test_timing_waits_for_a_better_price_within_the_goals_limits(monkeypatch):
     assert T4["type"] is None and any("locked" in n for n in T4["notes"])
 
 
+def test_last_weeks_top_free_agent_scorers(monkeypatch):
+    import datetime as dt
+    from types import SimpleNamespace
+    from app import journey, pickups
+    row = lambda team="NE", date="2026-12-06": {"team": team, "opp": "BUF", "date": date, "stats": {"rec": 5, "rec_yd": 100, "rec_tgt": 7}}
+    S = {"season": 2026, "weeks": [12, 13],
+         "rows": {12: {"1": row(date="2026-11-29"), "9": row(date="2026-11-29")},
+                  13: {"1": row(), "2": row(), "3": row(), "4": row(), "9": row()}},
+         "proj": {12: {}, 13: {"1": {"stats": {"rec_yd": 30}}}},
+         "pts": {12: {"1": 2.0, "9": 30.0}, 13: {"1": 27.4, "2": 13.6, "3": 4.0, "4": 20.0, "9": 3.0}},
+         "rank": {12: {"1": 60, "9": 3}, 13: {"1": 6, "2": 30, "3": 80, "4": 12, "9": 70}},
+         "tot": {"1": [29.4, 2], "2": [13.6, 1], "4": [20.0, 1], "9": [33.0, 2]}}
+    me = {"roster_id": 1, "manager": "me", "players": []}
+    nate = {"roster_id": 2, "manager": "Nate", "players": [{"id": "4"}]}
+    db = {pid: {"full_name": f"P{pid}", "position": "WR"} for pid in "12349"}
+    lg = SimpleNamespace(superflex=True, info={"scoring_settings": {"rec_yd": 0.1}}, teams={1: me, 2: nate}, me=me, players_db=db,
+                         player_asset=lambda pid: {"id": pid, "value": 300}, annotate=lambda a: a)
+    monkeypatch.setattr(journey, "index", lambda lg: {"4": [{"kind": "claimed", "date": "2026-12-09", "bid": 12}]})
+    # Past claims: five right after a starter-level week (P9 was WR3 in week 12), one not.
+    claims = [{"type": "claim", "season": 2026, "pos": "WR", "player_id": "9", "date": "2026-12-01", "bid": b} for b in (0, 5, 10, 20, 40)]
+    claims.append({"type": "claim", "season": 2026, "pos": "WR", "player_id": "1", "date": "2026-12-01", "bid": 99})  # after his WR60 week
+    H = pickups.hot(lg, S, claims, lambda a: {"mid": 1, "lo": 0, "hi": 3, "n": 8}, left=100, today=dt.date(2026, 12, 9))
+    assert H["week"] == 13 and H["fresh"] and H["hot_bid"]["n"] == 5 and H["hot_bid"]["mid"] == 10
+    assert [p["id"] for p in H["players"]] == ["1", "2"]  # free agents only, most points first; under 5 points isn't news
+    p1 = H["players"][0]
+    assert p1["big"] and p1["bid"]["basis"] == "hot" and p1["proj"] == 3.0 and p1["recent"] == [2.0] and p1["ppg"] == 14.7
+    assert not H["players"][1]["big"] and H["players"][1]["bid"]["mid"] == 1  # WR30: not a starter-level week, valued as usual
+    assert H["claimed"] == [{**{k: v for k, v in H["claimed"][0].items()}, "id": "4", "manager": "Nate", "bid": 12, "how": "claimed", "on": "2026-12-09", "mine": False}]
+    assert not pickups.hot(lg, S, claims, lambda a: {}, 100, today=dt.date(2026, 12, 20))["fresh"]  # a stale week
+    assert pickups.hot(lg, {"weeks": []}, claims, lambda a: {}, 100) is None
+
+
 def test_headshots_are_kept_on_disk_and_missing_ones_remembered(tmp_path, monkeypatch):
     import os
     import time
