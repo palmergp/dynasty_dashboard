@@ -86,6 +86,18 @@ def _week_games(lid: str, w: int, done: bool) -> list[tuple[dict, dict]]:
             if a.get("points") and b.get("points")]
 
 
+def _trade_asset(a: dict, name) -> dict:
+    """One thing a side received, for the trade graphic: a player, or a pick as '2027 2nd'
+    with whose it was and who it became."""
+    out = {"kind": a["kind"], "id": a["id"], "name": a["name"], "pos": a["pos"], "value": round(a.get("value") or 0)}
+    if a["kind"] == "pick":
+        r = a["round"]
+        out.update(label=f"{a['season']} {r}{'st' if r == 1 else 'nd' if r == 2 else 'rd' if r == 3 else 'th'}",
+                   orig=name(a["orig_roster_id"]), became=a["name"].split(" → ", 1)[1] if " → " in a["name"] else None,
+                   became_id=a.get("drafted"))
+    return out
+
+
 def analyze(lg, week: int | None = None) -> dict:
     ws = weeks(lg)
     if not ws:
@@ -229,20 +241,30 @@ def analyze(lg, week: int | None = None) -> dict:
 
     # ---- trades, waivers, movers
     trades = []
+    try:  # each side's total return, so the page's value split matches the verdict
+        from . import retro
+        ret = {x["id"]: {s["user_id"]: s["ret"]["total"] for s in x["sides"]} for x in retro.get(lg)["trades"]}
+    except Exception as e:
+        print(f"recap: total return unavailable: {e}")
+        ret = {}
     for t in getattr(lg, "parsed_trades", []):
         if str(t["season"]) != str(lg.season) or t["week"] != week:
             continue
         if t.get("undone"):
             continue
         if "edge_pct" in t:  # total return (retro.py): for a trade this fresh, mostly today's values
-            verdict = f"Edge {t['winner']} (+{t['edge_pct']:.0f}% on total return)" if t.get("winner") else "Even on total return"
+            winner, edge, basis = t.get("winner"), t["edge_pct"], "total return"
         else:
             best = max(t["sides"], key=lambda s: s["recv_value"] - s["sent_value"])
             size = max(best["recv_value"], best["sent_value"]) or 1
             edge = (best["recv_value"] - best["sent_value"]) / size * 100
-            verdict = f"Edge {best['manager']} (+{edge:.0f}% at today's values)" if edge >= 5 else "Even at today's values"
-        trades.append({"sides": [{"manager": s["manager"], "gets": [a["name"] for a in s["received"]] or ["FAAB"]} for s in t["sides"]],
-                       "verdict": verdict})
+            winner, basis = (best["manager"] if edge >= 5 else None), "today's values"
+        verdict = f"Edge {winner} (+{edge:.0f}% on {basis})" if winner else f"Even on {basis}"
+        tr = ret.get(t["id"], {})
+        trades.append({"id": t["id"], "verdict": verdict, "winner": winner, "edge_pct": round(edge, 1) if winner else None, "basis": basis,
+                       "sides": [{"manager": s["manager"], "roster_id": s["roster_id"], "gets": [a["name"] for a in s["received"]] or ["FAAB"],
+                                  "received": [_trade_asset(a, name) for a in s["received"]], "faab": s.get("faab") or 0,
+                                  "value": round(tr.get(s["user_id"], s["recv_value"]))} for s in t["sides"]]})
     bids = []
     for tx in sleeper.transactions(lid, week):
         if tx.get("type") == "waiver" and tx.get("status") == "complete" and (tx.get("settings") or {}).get("waiver_bid"):

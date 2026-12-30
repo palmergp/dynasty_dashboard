@@ -1383,3 +1383,56 @@ def test_contract_view_free_agency_cap_table_and_deals():
     assert (T["deal"], T["end"]) == ("Long-term deal after the franchise tag", 2027)
     assert [(h["deal"], h["current"]) for h in T["history"]] == [("Rookie deal", False), ("Franchise tag", False), ("Long-term deal after the franchise tag", True)]
     assert contract_view(deal("Extension", 2025, 4), 2026, 5, None)["end"] == 2029
+
+
+def test_recap_trade_assets_for_the_trade_graphic():
+    from app.recap import _trade_asset
+    name = {3: "MattOutten"}.get
+    p = _trade_asset({"kind": "pick", "id": "2027-2-3", "name": "2027 Round 2 pick", "pos": "PICK", "value": 1333.4,
+                      "season": 2027, "round": 2, "orig_roster_id": 3, "drafted": None}, name)
+    assert p["label"] == "2027 2nd" and p["orig"] == "MattOutten" and p["became"] is None and p["value"] == 1333
+    used = _trade_asset({"kind": "pick", "id": "2026-1-3", "name": "2026 Round 1 pick → Fernando Mendoza", "pos": "PICK", "value": 5000,
+                         "season": 2026, "round": 1, "orig_roster_id": 3, "drafted": "1234"}, name)
+    assert used["label"] == "2026 1st" and used["became"] == "Fernando Mendoza" and used["became_id"] == "1234"
+    assert _trade_asset({"kind": "pick", "id": "x", "name": "2028 Round 4 pick", "pos": "PICK", "value": 10, "season": 2028, "round": 4,
+                         "orig_roster_id": 9, "drafted": None}, name)["label"] == "2028 4th"
+    pl = _trade_asset({"kind": "player", "id": "5872", "name": "Deebo Samuel Sr.", "pos": "WR", "value": 2100.6}, name)
+    assert pl == {"kind": "player", "id": "5872", "name": "Deebo Samuel Sr.", "pos": "WR", "value": 2101}
+
+
+def test_share_snapshot_file_names():
+    """The snapshot's file for each API address (static/app.js's staticKey must agree)."""
+    from app.share import key
+    assert key("/api/overview") == "overview"
+    assert key("/api/recap?week=3") == "recap_week-3"
+    assert key("/api/player/4046/stats") == "player.4046.stats"
+    assert key("/api/trade-tree/1428935485501235200") == "trade-tree.1428935485501235200"
+    assert key("/api/wrapped/2025") == "wrapped.2025"
+    assert key("/api/scout?b=3&a=8") == key("/api/scout?a=8&b=3") == "scout_a-8_b-3"
+
+
+def test_share_working_copy_leaves_private_data_behind(tmp_path):
+    """The snapshot is built from a copy of data/ with the cache and league settings only: no notes,
+    overrides, offers or plans, other leagues' settings dropped, and (by default) nobody as "you"."""
+    import json
+    import shutil
+    from app.share import _working_copy
+    src = tmp_path / "data"
+    (src / "cache").mkdir(parents=True)
+    (src / "cache" / "x.json").write_text("{}")
+    lg = src / "leagues" / "123"
+    lg.mkdir(parents=True)
+    (lg / "user.json").write_text(json.dumps({"player_notes": {"1": "secret"}}))
+    (lg / "offers.json").write_text("[]")
+    cfg = {"league_id": "123", "username": "me", "my_strategy": "rebuild",
+           "profiles": {"123": {"name": "L", "username": "me"}, "456": {"name": "Other"}}}
+    (src / "config.json").write_text(json.dumps(cfg))
+    for as_me in (False, True):
+        work = _working_copy(src, as_me)
+        try:
+            assert (work / "cache" / "x.json").exists() and not (work / "leagues").exists()
+            c = json.loads((work / "config.json").read_text())
+            assert c["profiles"] == {"123": {"name": "L"}} and c["auto_refresh_minutes"] == 0
+            assert (c["username"] == "me") is as_me
+        finally:
+            shutil.rmtree(work)

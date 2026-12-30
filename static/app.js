@@ -14,7 +14,29 @@ window.addEventListener("unhandledrejection", e => { document.body.dataset.jsErr
 
 const state = { ov: null, trade: { a: null, b: null, aGives: [], bGives: [] }, teamCache: {}, cache: {} };
 
+// A shared snapshot (python -m app.share) runs with no server: each address reads a saved file
+// instead, and only its pages are in the menus. Controls that need the server are marked
+// "live-only" and hidden there.
+const STATIC = window.STATIC_SITE || null;
+if (STATIC) document.documentElement.classList.add("static-site");
+// /api/recap?week=3 -> data/recap_week-3.json. app/share.py has the same function (key()).
+const staticKey = path => {
+  const [base, q = ""] = path.replace(/^\/api\//, "").split("?");
+  const parts = [decodeURIComponent(base).replace(/\//g, ".")];
+  parts.push(...q.split("&").filter(Boolean).sort().map(x => decodeURIComponent(x).replace("=", "-")));
+  return parts.join("_").replace(/[^A-Za-z0-9_.-]/g, "");
+};
+async function staticApi(path, opts) {
+  if (opts.method && opts.method !== "GET") throw new Error("This is a read-only snapshot, so it can't save or change anything.");
+  let res;
+  try { res = await fetch(`data/${staticKey(path)}.json`); }
+  catch { throw new Error("Couldn't load this part of the snapshot. Check your connection and try again."); }
+  if (!res.ok) throw new Error("This part isn't in the shared snapshot.");
+  return res.json();
+}
+
 async function api(path, opts = {}) {
+  if (STATIC) return staticApi(path, opts);
   let res;
   try {
     res = await fetch(path, {
@@ -596,6 +618,14 @@ async function dashFeed(pending) {
 
 // Header: when the data was last rebuilt, and a prompt when the server has newer data.
 (function watchUpdates() {
+  if (STATIC) {  // a snapshot never changes: say when it was taken
+    const d = new Date(STATIC.built), el = $("#updated");
+    const when = isNaN(d) ? STATIC.built : d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+    const day = isNaN(d) ? "" : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const label = day && when.startsWith(day) ? `${esc(day)}<span class="snap-yr">${esc(when.slice(day.length))}</span>` : esc(when);  // phones drop the year
+    if (el) el.innerHTML = `<span class="chip snap-chip" ${tipAttr(`A read-only copy of Front Office from ${when}. Values, rosters, odds and stats are as of then; nothing here updates or saves.`)}>Snapshot · ${label}</span>`;
+    return;
+  }
   let seen = null, version = null;
   const ago = s => { const m = Math.round((Date.now() / 1000 - s) / 60); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
   async function tick() {
@@ -677,21 +707,48 @@ function suggestionCard(s, partnerRid) {
   </div>`;
 }
 
+// The partners ranked by fit down the side; the one you pick, with its packages, beside them.
+state.ptSel = state.ptSel ?? null;
+const partnerItem = (p, i) => {
+  const on = p.roster_id === state.ptSel, n = p.suggestions.length;
+  return `<button type="button" class="pt-item${on ? " on" : ""}" data-pt="${p.roster_id}" aria-pressed="${on}">
+    <span class="pt-rank">${i + 1}</span>
+    <span class="pt-name"><b>${esc(p.manager)}</b> <span class="badge w-${p.window}">${WINDOW_LABEL[p.window] || p.window}</span>
+      <span class="pt-n muted small">${n ? `${n} package${n === 1 ? "" : "s"}` : "no packages"}</span></span>
+    <span class="pt-fit"><span class="muted small">fit</span> <b>${p.fit}</b></span></button>`;
+};
+const partnerDetail = (p, i) => `<div class="row spread">
+    <div><h2>${i + 1}. <a href="#/team/${p.roster_id}">${esc(p.manager)}</a> ${windowBadge(p.window)} <span class="muted small">contend ${p.contend_score}</span></h2></div>
+    <div class="stat"><div class="k">${hint("Partner fit", HELP.fit)}</div><div class="v">${p.fit}</div></div>
+  </div>
+  <ul class="notes">${p.reasons.map(r => `<li>${esc(r)}</li>`).join("")}</ul>
+  ${p.suggestions.length ? p.suggestions.map(s => suggestionCard(s, p.roster_id)).join("") : `<p class="muted">No packages found that help you and that they'd plausibly accept.</p>`}`;
 async function viewPartners() {
   const [ov, partners] = await Promise.all([overview(), api("/api/suggestions")]);
   const me = ov.teams.find(t => t.is_me);
+  if (!partners.some(p => p.roster_id === state.ptSel)) state.ptSel = partners.length ? partners[0].roster_id : null;
+  const i = partners.findIndex(p => p.roster_id === state.ptSel);
+  setTimeout(() => wirePartners(partners), 0);
   return `<div class="card"><h1>Best trade partners</h1>
     <p class="muted">You're set as a <b>${WINDOW_LABEL[me.window]}</b>. Suggestions look for value arbitrage: assets worth more to them than to you
       (e.g. aging producers to contenders) for assets worth more to you (youth, picks). They're tuned by each manager's trade history.
       Acceptance is a model estimate, not a guarantee.</p></div>
-    ${partners.map((p, i) => `<div class="card">
-      <div class="row spread">
-        <div><h2>${i + 1}. <a href="#/team/${p.roster_id}">${esc(p.manager)}</a> ${windowBadge(p.window)} <span class="muted small">contend ${p.contend_score}</span></h2></div>
-        <div class="stat"><div class="k">${hint("Partner fit", HELP.fit)}</div><div class="v">${p.fit}</div></div>
-      </div>
-      <ul class="notes">${p.reasons.map(r => `<li>${esc(r)}</li>`).join("")}</ul>
-      ${p.suggestions.length ? p.suggestions.map(s => suggestionCard(s, p.roster_id)).join("") : `<p class="muted">No packages found that help you and that they'd plausibly accept.</p>`}
-    </div>`).join("")}`;
+    ${partners.length ? `<div class="pt-wrap">
+      <div class="card pt-list" data-nofold><h2>${hint("Partners by fit", HELP.fit)}</h2>
+        <div class="pt-items">${partners.map(partnerItem).join("")}</div></div>
+      <div class="card" id="pt-detail" data-nofold aria-live="polite">${partnerDetail(partners[i], i)}</div>
+    </div>` : `<div class="card"><p class="muted">No trade partners found.</p></div>`}`;
+}
+function wirePartners(partners) {
+  $$("[data-pt]").forEach(b => b.onclick = () => {
+    state.ptSel = +b.dataset.pt;
+    const i = partners.findIndex(p => p.roster_id === state.ptSel), host = $("#pt-detail");
+    if (i < 0 || !host) return;
+    $$("[data-pt]").forEach(x => { const on = x === b; x.classList.toggle("on", on); x.setAttribute("aria-pressed", String(on)); });
+    host.innerHTML = partnerDetail(partners[i], i);
+    const top = host.getBoundingClientRect().top;
+    if (top < 0 || top > innerHeight * 0.6) host.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+  });
 }
 
 // ---------------------------------------------------------------- evaluator
@@ -904,7 +961,7 @@ function teamOverview(t) {
         <p class="small">${WINDOW_PLAY[t.window] || ""}</p>
         ${posTable(t)}
         ${t.surplus && t.surplus.length ? `<p class="small">Deep at ${t.surplus.map(posBadge).join(" ")}: ${t.is_me ? "trade from strength" : "ask for one"}.</p>` : ""}
-        <label class="field" style="margin-top:10px">${hint("Window", HELP.window)}
+        <label class="field live-only" style="margin-top:10px">${hint("Window", HELP.window)}
           <select id="window-set">
             <option value="">Auto (${t.window_source === "auto" ? WINDOW_LABEL[t.window] : "model"})</option>
             ${["contend", "middle", "rebuild"].map(w => `<option value="${w}" ${t.window_source === "you" && t.window === w ? "selected" : ""}>${WINDOW_LABEL[w]}</option>`).join("")}
@@ -934,7 +991,7 @@ function teamTrading(t) {
         </tbody></table>
         <p class="muted small">Confidence ${Math.round(td.confidence * 100)}%, based on ${td.n_trades} trade(s). The trade edge is by ${hint("total return", HELP.totalReturn)}: points scored plus value kept or cashed out, so it includes hindsight.</p>` : ""}
       </div>
-      <div class="card"><h2>Your notes on ${t.is_me ? "yourself" : esc(t.manager)}</h2>
+      <div class="card live-only"><h2>Your notes on ${t.is_me ? "yourself" : esc(t.manager)}</h2>
         <textarea id="mgr-note" placeholder="e.g. Loves Bills players, slow to respond, always counters…">${esc(t.manager_note)}</textarea>
         <button id="save-mgr-note" style="margin-top:6px">Save note</button></div>
     </div>
@@ -945,7 +1002,7 @@ function teamTrading(t) {
 // Which calculator their trades lean toward, and the offers you've logged with them.
 async function loadMgrScout(t) {
   let S = null;
-  try { S = await api(`/api/scout?b=${t.roster_id}${state.ov && state.ov.me != null ? `&a=${state.ov.me}` : ""}`); } catch (e) { /* shown below */ }
+  try { S = await api(`/api/scout?b=${t.roster_id}${!STATIC && state.ov && state.ov.me != null ? `&a=${state.ov.me}` : ""}`); } catch (e) { /* shown below */ }
   const host = $("#mgr-scout");
   if (!host) return;
   if (!S) { host.innerHTML = `<h2>Calculator and offers</h2><p class="muted small">Couldn't load this right now.</p>`; return; }
@@ -964,8 +1021,8 @@ async function loadMgrScout(t) {
   host.innerHTML = `<h2>${hint("Calculator", HELP.calcLean)}</h2>${calc}
     <p class="muted small">From their past trades (and offers you've logged), valued on each calculator on that date. FantasyCalc keeps no history, so it can't be checked.</p>
     ${O ? `<h3>This season</h3><p class="small">Playoff odds <b>${Math.round(O.playoff_pct)}%</b> · title <b>${Math.round(O.title_pct)}%</b></p>` : ""}
-    ${t.is_me ? "" : `<h3>Offers you've logged</h3>${offers ? `<ul class="notes" style="color:var(--text)">${offers}</ul>` : '<p class="muted small">None yet.</p>'}
-    <p class="small"><a href="#/offers">Offer log →</a></p>`}`;
+    ${t.is_me ? "" : `<div class="live-only"><h3>Offers you've logged</h3>${offers ? `<ul class="notes" style="color:var(--text)">${offers}</ul>` : '<p class="muted small">None yet.</p>'}
+    <p class="small"><a href="#/offers">Offer log →</a></p></div>`}`;
 }
 
 function teamTrades(t) {
@@ -1008,8 +1065,8 @@ async function viewPlayers() {
     <div class="row spread"><h1>Rostered players</h1>
       <div class="row"><input id="p-q" placeholder="Search name / team / owner"><select id="p-pos"><option value="">All positions</option>${["QB", "RB", "WR", "TE"].map(p => `<option>${p}</option>`).join("")}</select>
       <label class="small"><input type="checkbox" id="p-disagree"> Sources disagree</label></div></div>
-    <p class="muted small">Values are blended FantasyCalc / KeepTradeCut / DynastyProcess on a common 0–10,000 curve. Set an override to use your own value everywhere (trade evaluation, suggestions). Clear the field to remove it.</p>
-    <div class="scroll"><table id="p-table"><thead><tr><th></th><th>Player</th><th>Owner</th><th class="num">Value</th><th class="num">Win-now</th><th class="num">FC</th><th class="num">KTC</th><th class="num">DP</th><th class="num">30d</th><th class="num">${hint("Breakout", HELP.breakout)}</th><th>${hint("Age outlook", HELP.ageOutlook)}</th><th>Your override</th><th>Your note</th></tr></thead><tbody></tbody></table></div>
+    <p class="muted small">Values are blended FantasyCalc / KeepTradeCut / DynastyProcess on a common 0–10,000 curve.<span class="live-only"> Set an override to use your own value everywhere (trade evaluation, suggestions). Clear the field to remove it.</span></p>
+    <div class="scroll"><table id="p-table"><thead><tr><th></th><th>Player</th><th>Owner</th><th class="num">Value</th><th class="num">Win-now</th><th class="num">FC</th><th class="num">KTC</th><th class="num">DP</th><th class="num">30d</th><th class="num">${hint("Breakout", HELP.breakout)}</th><th>${hint("Age outlook", HELP.ageOutlook)}</th><th class="live-only">Your override</th><th class="live-only">Your note</th></tr></thead><tbody></tbody></table></div>
   </div>`;
 }
 function wirePlayers() {
@@ -1028,8 +1085,8 @@ function wirePlayers() {
       <td class="num ${signCls(a.trend)}">${a.trend ? (a.trend > 0 ? "+" : "") + fmt(a.trend) : ""}</td>
       <td class="num" data-sort="${a.breakout ?? 0}">${a.breakout ? `<span class="${a.breakout >= 40 ? "bo-hi" : ""}">${a.breakout}</span>` : '<span class="muted">0</span>'}</td>
       <td data-sort="${a.age_outlook ? a.age_outlook.y1_pct : ""}">${a.age_outlook ? `${verdictBadge(a.age_outlook)} <span class="small muted">${a.age_outlook.y1_pct > 0 ? "+" : ""}${a.age_outlook.y1_pct.toFixed(0)}%</span>` : ""}</td>
-      <td><input type="number" class="ov" data-id="${a.id}" value="${a.override ?? ""}" placeholder="${Math.round(a.market)}"></td>
-      <td><input class="pn" data-id="${a.id}" value="${esc(a.user_note)}" placeholder="Add note…" style="width:200px"></td></tr>`).join("");
+      <td class="live-only"><input type="number" class="ov" data-id="${a.id}" value="${a.override ?? ""}" placeholder="${Math.round(a.market)}"></td>
+      <td class="live-only"><input class="pn" data-id="${a.id}" value="${esc(a.user_note)}" placeholder="Add note…" style="width:200px"></td></tr>`).join("");
     $$(".ov").forEach(inp => inp.onchange = async () => {
       await api("/api/override", { method: "POST", body: { kind: "player", key: inp.dataset.id, value: inp.value === "" ? null : +inp.value } });
       invalidate(); toast("Override saved"); state.players = await api("/api/players"); draw();
@@ -1071,31 +1128,35 @@ const gapTxt = m => m.leader ? `<b>${esc(m.leader)}</b> +${fmt(m.gap)} <span cla
 const resBadge = r => `<span class="badge res-${r}">${{ won: "Won", lost: "Lost", even: "Even" }[r]}</span>`;
 const signed = n => `<span class="${signCls(n)}">${n > 0 ? "+" : ""}${fmt(n)}</span>`;
 
-function reviewCard(t, me) {
+const TR_CHEV = '<svg class="ico tr-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
+function tradeRow(t, me) {
   const mine = t.sides.some(s => s.user_id === me);
-  return `<div class="card${mine ? " me-card" : ""}">
-    <div class="row spread"><div><b>${esc(t.date)}</b> <span class="muted small">${t.season}${t.week ? ` wk ${t.week}` : ""}</span>
-      ${t.before_history ? ` <span class="badge res-even" ${tipAttr("Made before value history starts, so 'at the time' uses the first available snapshot.")}>early</span>` : ""}</div>
-      <div>${t.undone ? `<span class="badge res-even" ${tipAttr("Everything in it went straight back soon after, so it isn't counted in records or anyone's results.")}>Undone</span> <span class="muted small">reversed ${esc(t.undone)}</span>`
-        : t.total.leader ? `<b>${esc(t.total.leader)} won</b>` : "Even so far"}</div></div>
+  const got = s => {
+    const xs = s.received.map(a => esc(a.name || ""));
+    if (s.faab) xs.push(`$${s.faab} FAAB`);
+    return xs.length > 3 ? `${xs.slice(0, 3).join(", ")} <span class="muted">+${xs.length - 3} more</span>` : xs.join(", ") || '<span class="muted">nothing</span>';
+  };
+  const verdict = t.undone ? `<span class="badge res-even">Undone</span>`
+    : t.total.leader ? `<b>${esc(t.total.leader)}</b> won <span class="delta-pos">+${fmt(t.total.gap)}</span>` : `<span class="muted">Even so far</span>`;
+  return `<details class="tr-row${mine ? " mine" : ""}"><summary>${TR_CHEV}
+      <span class="tr-date"><b>${esc(t.date)}</b> <span class="muted small">${t.season}${t.week ? ` wk ${t.week}` : ""}</span></span>
+      <span class="tr-sides">${t.sides.map(s => `<span><b>${esc(s.manager)}</b> <span class="muted">got</span> ${got(s)}</span>`).join("")}</span>
+      <span class="tr-verdict">${verdict}</span></summary>
+    <div class="tr-body">${reviewBody(t, me)}</div></details>`;
+}
+function reviewBody(t, me) {
+  const foot = x => `${hint("Total return", HELP.totalReturn)}: ${fmt(x.ret.points)} pts (≈${fmt(x.ret.production)}) + ${fmt(x.ret.exited)} cashed out + ${fmt(x.ret.held)} still held = <b>${fmt(x.ret.total)}</b> · net ${signed(x.ret.net)}
+    <div class="muted">Value gap: ${signed(x.net_then)} then → ${signed(x.net_now)} now</div>`;
+  return `${t.before_history || t.undone ? `<p class="small" style="margin:0 0 8px">${t.before_history ? `<span class="badge res-even" ${tipAttr("Made before value history starts, so 'at the time' uses the first available snapshot.")}>early</span> ` : ""}${t.undone
+      ? `<span class="badge res-even" ${tipAttr("Everything in it went straight back soon after, so it isn't counted in records or anyone's results.")}>Undone</span> <span class="muted">reversed ${esc(t.undone)}</span>` : ""}</p>` : ""}
+    ${tradeGraphic(retroTrade(t, me, true), null, { foot })}
     <div class="moments">
-      <div><div class="k">${hint("Total return", HELP.totalReturn)}</div><div class="v">${gapTxt(t.total)}</div></div>
       <div><div class="k">${hint("At the time", HELP.atTime)}</div><div class="v">${gapTxt(t.then)}</div></div>
       <div><div class="k">${hint("Peak gap", HELP.peakGap)} · ${esc(t.peak.date)}</div><div class="v">${gapTxt(t.peak)}</div></div>
       <div><div class="k">${hint("Today", HELP.today)}</div><div class="v">${gapTxt(t.now)}</div></div>
     </div>
-    <div class="tsides" style="grid-template-columns:repeat(${t.sides.length},minmax(0,1fr))">
-      ${t.sides.map(s => `<div><div class="side-h">${esc(s.manager)} ${resBadge(s.result)} <span class="muted small">gets</span></div>
-        <table data-nosort class="small"><tbody>${s.received.map(a => `<tr><td>${posBadge(a.pos)}</td><td>${pName(a)}<div class="muted">${retStatus(a.ret)}</div></td>
-          <td class="num muted">${fmt(a.then)} →</td><td class="num"><b>${fmt(a.now)}</b></td><td class="num muted">${a.points ? a.points.toFixed(0) + " pts" : ""}</td></tr>`).join("")
-          || '<tr><td class="muted">Nothing</td></tr>'}</tbody></table>
-        ${s.faab ? `<div class="small muted">+ $${s.faab} FAAB</div>` : ""}
-        <div class="small" style="margin-top:4px">${hint("Total return", HELP.totalReturn)}: ${fmt(s.ret.points)} pts (≈${fmt(s.ret.production)}) + ${fmt(s.ret.exited)} cashed out + ${fmt(s.ret.held)} still held = <b>${fmt(s.ret.total)}</b> · net ${signed(s.ret.net)}</div>
-        <div class="small muted">Value gap: ${signed(s.net_then)} then → ${signed(s.net_now)} now</div></div>`).join("")}
-    </div>
     <div class="row spread" style="align-items:center"><details class="tableview" data-trade="${esc(t.id)}" style="flex:1"><summary>Value over time</summary><div class="tr-chart"></div></details>
-      <a class="small" href="#/tree/${esc(t.id)}">Trade tree →</a></div>
-  </div>`;
+      <a class="small" href="#/tree/${esc(t.id)}">Trade tree →</a></div>`;
 }
 
 // Where a received asset ended up, for total return: still held, or traded/dropped (and its value then).
@@ -1147,8 +1208,11 @@ async function viewHistory() {
         <tbody>${R.managers.map(m => `<tr><td>${esc(m.manager)}</td><td class="num">${fmt(m.net_then)}</td><td class="num">${fmt(m.net_total)}</td></tr>`).join("")}</tbody></table></details>
     </div>
   </div>
-  ${shown.slice(0, limit).map(t => reviewCard(t, me)).join("") || '<div class="card muted">No trades match.</div>'}
-  ${shown.length > limit ? `<p><button onclick='setTr("all", true)'>Show all ${shown.length} trades</button></p>` : ""}`;
+  <div class="card" data-nofold><div class="row spread"><h2>${tr.mgr ? `${esc((R.managers.find(m => m.user_id === tr.mgr) || {}).manager || "")}'s trades` : "Trades"} <span class="muted small">${shown.length}${tr.season !== "all" ? ` in ${tr.season}` : ""}</span></h2>
+      <span class="muted small">Newest first · open one for the full breakdown</span></div>
+    ${shown.length ? `<div class="tr-rows">${shown.slice(0, limit).map(t => tradeRow(t, me)).join("")}</div>` : '<p class="muted">No trades match.</p>'}
+    ${shown.length > limit ? `<p><button onclick='setTr("all", true)'>Show all ${shown.length} trades</button></p>` : ""}
+  </div>`;
 }
 
 function drawReview(R, shown) {
@@ -2400,7 +2464,7 @@ async function viewRecords() {
     <p class="small muted"><a href="#/drafts">Drafter rankings →</a></p>`;
   const pickRow = x => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, signed(x.change), `${esc(x.manager)} · ${esc(x.draft)} ${esc(x.pick)} · ${fmt(x.draft_value)} → ${fmt(x.now_value)}`];
   const wvRow = (x, v) => [`${posBadge(x.pos)} <b>${pName(x)}</b>`, v, `${esc(x.manager)} · ${esc(x.date)} · ${x.type === "claim" ? `claim $${x.bid}` : "free agent"} · ${esc(x.outcome)}`];
-  const section = (title, cards) => { const body = cards.join(""); return body ? `<h2 class="sec">${title}</h2><div class="grid g3">${body}</div>` : ""; };
+  const section = (title, cards) => { const body = cards.join(""); return body ? `<div class="card rec-sec"><h2>${title}</h2><div class="grid g3">${body}</div></div>` : ""; };
   // Biggest fleece, by the metric picked in its dropdown (peak gap by default).
   const FLEECE = {
     total: { label: "Total return", help: HELP.totalReturn, rows: T.total,
@@ -2695,8 +2759,9 @@ const verdictBadge = o => o ? `<span class="badge ${VERDICT[o.verdict][1]}" ${ti
 // Player photos: Sleeper's headshots, kept on our server (/api/headshot). A player without one
 // gets his initials instead (swapped in when the image fails to load).
 const pInitials = name => String(name || "").replace(/\b(Jr|Sr|II|III|IV|V)\.?$/i, "").split(/[\s.-]+/).filter(w => /^[A-Za-z]/.test(w)).map(w => w[0]).slice(0, 2).join("").toUpperCase();
-const headshot = (id, name, cls = "", attrs = "") => /^\d+$/.test(String(id || ""))
-  ? `<img class="hs ${cls}" src="/api/headshot/${id}" alt="" loading="lazy" decoding="async" data-i="${esc(pInitials(name))}" ${attrs}>`
+const noPhoto = STATIC ? new Set(STATIC.photos ? STATIC.no_photo || [] : []) : null;  // a snapshot knows who has none
+const headshot = (id, name, cls = "", attrs = "") => /^\d+$/.test(String(id || "")) && !(STATIC && (!STATIC.photos || noPhoto.has(String(id))))
+  ? `<img class="hs ${cls}" src="${STATIC ? `img/${id}.jpg` : `/api/headshot/${id}`}" alt="" loading="lazy" decoding="async" data-i="${esc(pInitials(name))}" ${attrs}>`
   : `<span class="hs hs-none ${cls}" aria-hidden="true" ${attrs}><i>${esc(pInitials(name))}</i></span>`;
 document.addEventListener("error", e => {
   const img = e.target;
@@ -3219,7 +3284,7 @@ async function viewDeadline() {
     </div>
     ${D.buyers.length ? `<h3>Buyers</h3><div class="row">${D.buyers.map(b => `<span class="badge tag">${esc(b.manager)} · ${b.playoff_pct.toFixed(0)}%${b.needs.length ? " · needs " + b.needs.join(", ") : ""}</span>`).join(" ")}</div>` : ""}
   </div>
-  ${D.players.map(r => `<div class="card">
+  ${D.players.map(r => `<div class="card" data-chip="${esc(r.name)}">
     <div class="row spread"><div><h2>${posBadge(r.pos)} ${playerLink(r.id, r.name)} ${verdictBadge(r.verdict ? { verdict: r.verdict } : null)}</h2>
       <div class="muted small">${r.age ? r.age + "y · " : ""}${esc(r.nfl_team || "")}${r.injury ? ` · <span class="delta-neg">${esc(r.injury)}</span>` : ""}</div></div>
       <div class="row">
@@ -3275,7 +3340,7 @@ async function viewFuture() {
     drawFuture(F);
     // Default target: the later year where you're closest to (or furthest above) the playoff line.
     const best = S ? F.years.slice(1).reduce((b, y, i) => (S.gap[i + 1] > S.gap[b + 1] ? i : b), 0) : 0;
-    loadTarget(F, state.targetYear || F.years[best + 1]);
+    if (!STATIC) loadTarget(F, state.targetYear || F.years[best + 1]);  // your trades: not in a shared snapshot
   }, 0);
   const n = F.years.length, y2 = Math.min(2, n - 1);
   let headline = "";
@@ -3293,7 +3358,7 @@ async function viewFuture() {
       <div class="d muted">${S.gap[i] >= 0 ? `${ppw(S.gap[i])} pts above` : `${ppw(-S.gap[i])} pts below`} the playoff line</div>
       ${me.odds && me.odds[i] != null ? `<div class="d muted">${oddsPct(me.odds[i])} playoff odds</div>` : ""}</div>`).join("")}</div>` : ""}
   </div>
-  <div class="card" id="fu-target"></div>
+  <div class="card live-only" id="fu-target"></div>
   <div class="card"><h2>Points a week by year</h2><div id="fu-legend"></div><div id="fu-line"></div><p class="muted small">Highlighted: you, the playoff line, and the teams projected on top in ${esc(F.years[y2])}.</p></div>
   <div class="card"><h2>All teams</h2><div class="scroll"><table>
     <thead><tr><th>Team</th>${F.years.map(y => `<th class="num">${esc(y)}</th>`).join("")}<th class="num">Franchise value ${esc(F.years[y2])}</th></tr></thead>
@@ -3626,14 +3691,77 @@ async function viewRecap(week) {
       <div class="side lost"><span>${esc(g.dog)}</span><span class="pts">${100 - g.fav_prob}%</span></div>
       <div class="meta">projected ${g.fav_proj.toFixed(0)} – ${g.dog_proj.toFixed(0)}</div></div>`).join("")}</div>
     <p class="muted small">From each team's best lineup by this week's Sleeper projections. Game of the week: the closest game with the most playoff stakes.</p></div>` : ""}
+  ${R.trades.length ? `<div class="card"><h2>Trades <span class="muted small">${R.trades.length}</span></h2>${R.trades.map(t => t.sides[0].received
+      ? tradeGraphic(t, me) : `<p>${t.sides.map(x => `<b>${esc(x.manager)}</b> gets ${esc(x.gets.join(", "))}`).join("; ")}. <span class="muted">${esc(t.verdict)}.</span></p>`).join("")}
+    ${R.trades.some(t => t.basis === "total return") ? `<p class="muted small" style="margin-top:10px">Values are today's. Each bar splits the trade by total return: what each side got, valued today (one star counts for more than several smaller pieces), plus the points it has scored for them since.</p>` : ""}</div>` : ""}
   <div class="grid g2">
-    ${R.trades.length ? `<div class="card"><h2>Trades</h2><ul class="notes">${R.trades.map(t => `<li>${t.sides.map(x => `<b>${esc(x.manager)}</b> gets ${esc(x.gets.join(", "))}`).join("; ")}. <span class="muted">${esc(t.verdict)}.</span></li>`).join("")}</ul></div>` : ""}
     ${R.waivers.length ? `<div class="card"><h2>Biggest waiver bids</h2><table data-nosort><tbody>${R.waivers.map(b => `<tr><td>${posBadge(b.pos)} ${pName(b, b.player)}</td><td>${esc(b.manager)}</td><td class="num">$${b.bid}</td></tr>`).join("")}</tbody></table></div>` : ""}
     ${M ? `<div class="card"><h2>Dynasty value movers</h2><table data-nosort><tbody>${[...M.up, ...M.down].map(m => `<tr><td>${posBadge(m.pos)} ${playerLink(m.id, m.name)}</td><td class="small">${esc(m.manager)}</td>
       <td class="num ${signCls(m.pct)}">${pct(m.pct, 0)}</td></tr>`).join("")}</tbody></table><p class="muted small">DynastyProcess, over the week.</p></div>` : ""}
   </div>
   <div class="card"><div class="row spread"><h2>For the league chat</h2><div class="row"><label class="small"><input type="checkbox" id="rc-emoji" checked> Emoji</label><button class="primary" id="rc-copy">Copy</button></div></div>
     <textarea id="rc-text" rows="16" style="width:100%">${esc(R.text_emoji)}</textarea></div>`;
+}
+
+// One trade as a picture: each team with what it got, side by side, and a bar splitting the value.
+// Your side is always blue; the others take the next colors in order. Used by the weekly recap,
+// Wrapped and Trade history. A side is yours if it says so (mine) or carries your roster id (me).
+// opts: head (a line above the teams), foot (side => HTML under its list), cls (an extra class).
+const TRADE_SWAP = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h12l-3-3M17 17H5l3 3"/></svg>';
+function tradeGraphic(t, me, opts = {}) {
+  const isMine = x => x.mine ?? (me != null && x.roster_id === me);
+  const keys = [...t.sides.keys()];
+  const order = [...keys].sort((a, b) => isMine(t.sides[b]) - isMine(t.sides[a]));
+  const offset = isMine(t.sides[order[0]]) ? 0 : 1, color = {};
+  order.forEach((k, j) => { color[k] = `var(--series-${(j + offset) % 8 + 1})`; });
+  const total = t.sides.reduce((a, x) => a + Math.max(0, x.value || 0), 0) || 1;
+  const share = x => Math.round(100 * Math.max(0, x.value || 0) / total);
+  // The photo leads each row, so the name links without the small one player links carry.
+  const link = (id, name) => /^\d+$/.test(String(id || "")) ? `<a class="plink" href="#/player/${esc(id)}">${esc(name)}</a>` : esc(name);
+  const asset = a => {
+    const pick = a.kind === "pick";
+    const pic = pick ? (a.became_id ? headshot(a.became_id, a.became, "hs-tg") : '<span class="tg-pick" aria-hidden="true">PICK</span>') : headshot(a.id, a.name, "hs-tg");
+    const label = pick ? `<b>${esc(a.label)}</b>${a.orig ? ` <span class="muted small">${esc(a.orig)}'s</span>` : ""}${a.became ? `<div class="small">→ ${link(a.became_id, a.became)}</div>` : ""}`
+      : `${posBadge(a.pos)} ${link(a.id, a.name)}`;
+    return `<li>${pic}<span class="tg-name">${label}${a.note ? `<div class="muted small">${a.note}</div>` : ""}</span><span class="tg-val">${fmt(a.value)}</span></li>`;
+  };
+  const side = k => {
+    const x = t.sides[k], mine = isMine(x), won = t.winner && t.winner === x.manager;
+    return `<div class="tg-side${mine ? " mine" : ""}" style="--side:${color[k]}">
+      <div class="tg-head">${avatar(x.manager, "sm")}<div class="tg-who"><b>${esc(x.manager)}</b>${mine ? ' <span class="muted small">(you)</span>' : ""}<div class="muted small">gets</div></div>
+        ${won ? `<span class="badge acc-Likely">Ahead</span>` : ""}</div>
+      <ul class="tg-assets">${x.received.map(asset).join("")}${x.faab ? `<li><span class="tg-pick" aria-hidden="true">$</span><span class="tg-name">$${x.faab} FAAB</span><span class="tg-val"></span></li>` : ""}
+        ${x.received.length || x.faab ? "" : '<li class="muted">Nothing</li>'}</ul>
+      ${opts.foot ? `<div class="tg-foot small">${opts.foot(x)}</div>` : ""}</div>`;
+  };
+  const cols = keys.length === 2 ? `${side(0)}<div class="tg-swap">${TRADE_SWAP}</div>${side(1)}` : keys.map(side).join("");
+  const tip = k => tipAttr(`${t.sides[k].manager}: ${fmt(t.sides[k].value)} by ${t.basis || "value"} (${share(t.sides[k])}% of the trade)`);
+  return `<div class="tg${opts.cls ? ` ${opts.cls}` : ""}">${opts.head ? `<div class="tg-top">${opts.head}</div>` : ""}
+    <div class="tg-cols n${keys.length}">${cols}</div>
+    <div class="tg-bar">${keys.map(k => `<i style="flex:${Math.max(1, t.sides[k].value || 0)};background:${color[k]}" ${tip(k)}></i>`).join("")}</div>
+    <div class="tg-legend">${keys.map(k => `<span><b>${esc(t.sides[k].manager)}</b> ${share(t.sides[k])}% <span class="muted">· ${fmt(t.sides[k].value)}</span></span>`).join("")}</div>
+    <p class="small tg-verdict">${t.winner ? `<b>${esc(t.winner)}</b> ahead by ${num1(t.edge_pct)}%` : "Even so far"} on ${t.basis === "total return" ? hint("total return", HELP.totalReturn) : esc(t.basis || "value")}
+      ${t.basis === "total return" ? "" : `<span class="muted">· values are today's</span>`}</p>
+  </div>`;
+}
+// A trade from the trade retrospective (Trade history, Wrapped) in the graphic's terms. Values are
+// today's; each side's bar share is its total return. detail adds each asset's value then and where it went.
+const ordinal = r => `${r}${r == 1 ? "st" : r == 2 ? "nd" : r == 3 ? "rd" : "th"}`;
+function retroTrade(t, meUid, detail = false) {
+  const total = t.total || { leader: t.winner, pct: t.pct };
+  const asset = a => {
+    const r = a.ret, gone = r && r.status !== "held";
+    const note = detail ? [`${fmt(a.then)} then`, a.points ? `${a.points.toFixed(0)} pts for them` : "", r ? (gone ? retStatus(r) : "still held") : ""].filter(Boolean).join(" · ")
+      : [a.points ? `${a.points.toFixed(0)} pts for them` : "", gone ? `${esc(r.status)} ${esc(r.exit || "")}`.trim() : ""].filter(Boolean).join(" · ");
+    const p = a.pick;
+    if (!p) return { kind: "player", id: a.id, name: a.name, pos: a.pos, value: a.now, note };
+    const m = /^(\d{4}) Round (\d+)/.exec(p.label || ""), su = /^(\d{4}) startup pick, round (\d+)/.exec(p.label || "");
+    return { kind: "pick", id: a.id, name: a.name, pos: "PICK", value: a.now, note, orig: p.orig, became: p.became, became_id: p.became_id,
+      label: su ? `${su[1]} startup R${su[2]}` : m ? `${m[1]} ${ordinal(+m[2])}` : p.label || a.name };
+  };
+  return { winner: total.leader, edge_pct: total.pct, basis: "total return",
+    sides: t.sides.map(x => ({ manager: x.manager, mine: meUid != null && x.user_id === meUid, faab: x.faab, value: x.ret ? x.ret.total : 0,
+      ret: x.ret, net_then: x.net_then, net_now: x.net_now, received: x.received.map(asset) })) };
 }
 
 // ---------------------------------------------------------------- lineup (start/sit)
@@ -4814,7 +4942,6 @@ async function viewWrapped(season) {
     ["Biggest spender", best("faab"), t => `$${t.faab} FAAB`],
     ["Most trades", T.most_active, t => `${t.n} trades${t.tied > 1 ? ` (${t.tied}-way tie)` : ""}`],
   ].filter(([, t]) => t);
-  const sides = x => x.sides.map(s => `<div><b>${esc(s.manager)}</b> got ${s.received.map(a => `${a.kind === "player" ? posBadge(a.pos) + " " : ""}${pName(a)}`).join(", ") || "nothing"}${s.faab ? ` + $${s.faab} FAAB` : ""}</div>`).join("");
   return `<div class="card">
     <div class="row spread"><div><h1>Season wrapped <span class="muted">· ${W.season}${so}</span></h1>
         <p class="muted">${esc(W.league || "")}: ${W.n_teams} teams, ${W.weeks} regular-season weeks${W.playoff_weeks ? `, ${W.playoff_weeks} of playoffs` : ""}. Play the recap, then dig into the numbers below.</p></div>
@@ -4862,9 +4989,12 @@ async function viewWrapped(season) {
     <div class="card"><h2>Biggest bids</h2><table data-nosort><tbody>${K.bids.map(p => `<tr${mark(p)}><td><b>${esc(p.manager)}</b></td><td>${posBadge(p.pos)} ${pName(p)}</td><td class="num">$${p.bid}</td><td class="num small muted">${num1(p.points)} pts</td></tr>`).join("") || '<tr><td class="muted">No bids.</td></tr>'}</tbody></table>
       <p class="muted small">Points: what he scored in their lineup the rest of the season.</p></div>
   </div>
-  <div class="card"><h2>${hint(`Trades (${T.list.length})`, HELP.fleece)}</h2>${T.list.length ? `<div class="scroll"><table data-nosort><tbody>${T.list.map(x => `<tr class="${T.fleece && x.id === T.fleece.id ? "me" : ""}"><td class="small">${esc(x.date)}<div class="muted">${x.week ? `wk ${x.week}` : "offseason"}</div></td>
-      <td class="small">${sides(x)}</td><td class="num small">${x.winner ? `<b>${esc(x.winner)}</b> +${fmt(x.gap)}<div class="muted">${num1(x.pct)}% of the deal</div>` : '<span class="muted">even</span>'}</td></tr>`).join("")}</tbody></table></div>
-      ${T.fleece ? `<p class="muted small">Highlighted: the biggest fleece of the season.</p>` : ""}` : '<p class="muted">No trades this season.</p>'}</div>
+  <div class="card"><h2>${hint(`Trades (${T.list.length})`, HELP.fleece)}</h2>${T.list.length ? `<div class="tg-grid">${T.list.map(x => {
+      const fl = T.fleece && x.id === T.fleece.id;
+      return tradeGraphic(retroTrade(x, W.me), null, { cls: fl ? "fleece" : "",
+        head: `<b>${esc(x.date)}</b> <span class="muted small">${x.week ? `week ${x.week}` : "offseason"}</span>${fl ? ` <span class="badge acc-Likely" ${tipAttr("The biggest win by total return this season.")}>Fleece of the year</span>` : ""}` });
+    }).join("")}</div>
+      <p class="muted small" style="margin-top:10px">Values are today's. Each bar splits the trade by total return: what each side got, valued today (one star counts for more than several smaller pieces), plus the points it scored for them.</p>` : '<p class="muted">No trades this season.</p>'}</div>
   ${D ? `<div class="card"><h2>${esc(D.label)}</h2>
     <p>${D.first ? `First pick: ${posBadge(D.first.pos)} ${pName(D.first)} to <b>${esc(D.first.manager)}</b>.` : ""} ${D.n} picks, valued on draft day and today.</p>
     <div class="grid g2"><div><h3>Steals</h3><table data-nosort><tbody>${D.steals.map(p => `<tr><td>${posBadge(p.pos)} ${pName(p)} <span class="muted small">${esc(p.manager)} · #${p.pick_no}</span></td><td class="num delta-pos">+${fmt(p.change)}</td></tr>`).join("")}</tbody></table></div>
@@ -4985,7 +5115,7 @@ function wrappedSlides(W) {
   if (K.best[0]) { const b = K.best[0]; add({ fx: "sparkle", photo: b, shine: true, theme: ["#1e0b3b", "#6d28d9"], kicker: "The pickup of the year", big: esc(b.name), text: true, sub: `${num1(b.points)} points for ${esc(b.manager)}`, extra: `${b.bid ? `Cost: $${b.bid}.` : "Cost: nothing. Free agent."} ${b.week ? `Picked up in week ${b.week}.` : "Picked up in the offseason."}` }); }
   if (T.list.length) add({ fx: "ticker", kicker: "Deals were made", count: { to: T.list.length, f: v => fmt(v) }, sub: T.list.length === 1 ? "trade" : "trades", extra: T.most_active ? (T.most_active.tied > 1 ? `${T.most_active.tied} managers tied for the most, with ${T.most_active.n} each.` : `${esc(T.most_active.manager)} was the busiest dealer, with ${T.most_active.n}.`) : "" });
   if (T.fleece) { const f = T.fleece; add({ fx: "sheep", theme: ["#0c2a3a", "#0e7490"], kicker: "The fleece of the year", big: esc(f.winner), text: true, sub: `won the deal by ${fmt(f.gap)} in value (${num1(f.pct)}%)`, ms: 8000,
-    extra: f.sides.map(s => `<div class="wr-side"><b>${esc(s.manager)}</b> got ${s.received.map(a => `${a.kind === "player" ? pic(a) : ""}${esc(a.name)}`).join(", ") || "nothing"}</div>`).join("") + '<div class="wr-note">By total return: points scored plus value kept or cashed out</div>' }); }
+    extra: tradeGraphic(retroTrade(f, W.me), null, { cls: "on-slide" }) + '<div class="wr-note">By total return: points scored plus value kept or cashed out</div>' }); }
   if (D && D.first) add({ fx: "flash", photo: D.first, theme: ["#0b0b12", "#3f3f46"], kicker: esc(D.label), big: esc(D.first.name), text: true, sub: `went first overall, to ${esc(D.first.manager)}`,
     extra: [D.steals[0] && D.steals[0].change > 0 ? `Steal: ${pic(D.steals[0])}${esc(D.steals[0].name)} at #${D.steals[0].pick_no}, up ${fmt(D.steals[0].change)}.` : "",
       D.busts[0] && D.busts[0].change < 0 ? `Ouch: ${pic(D.busts[0])}${esc(D.busts[0].name)} at #${D.busts[0].pick_no}, down ${fmt(-D.busts[0].change)}.` : ""].filter(Boolean).join("<br>") });

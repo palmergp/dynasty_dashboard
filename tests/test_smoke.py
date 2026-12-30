@@ -27,13 +27,13 @@ pytestmark = pytest.mark.skipif(not os.environ.get("SMOKE"), reason="set SMOKE=1
 ROUTES = {
     "#/": "League landscape", "#/rankings": "Franchise rankings", "#/season": "Playoff odds",
     "#/draftprep": "<h1>Upcoming draft", "#/partners": "<h1>Best trade partners", "#/trade": "Team A gives",
-    "#/team": "<h1>Managers", "#/team/1": "<h2>Roster</h2>", "#/team/1/trading": "Manager profile", "#/team/1/trades": "<h2>Trades</h2>",
+    "#/team": "<h1>Managers", "#/team/1": ">Roster</h2>", "#/team/1/trading": "Manager profile", "#/team/1/trades": ">Trades</h2>",
     "#/drafts/1": "Drafter profile", "#/waivers/1": "All pickups",
     "#/players": "Rostered players", "#/pickups": "<h1>Free agents",
     "#/breakouts": "Breakout watch", "#/drafts": "<h1>Past drafts", "#/waivers": "<h1>Pickup history",
     "#/history": "<h1>Trade history", "#/records": "Record book", "#/settings": "Valuation",
     "#/deadline": "<h1>Deadline sell list", "#/buylow": "<h1>Buy low", "#/future": "<h1>Rebuild timeline", "#/prices": "<h1>League prices",
-    "#/recap": "<h2>Scoreboard", "#/lineup": "<h1>Lineup", "#/secondhalf": "<h1>Second half", "#/roster": "<h1>Roster room", "#/hitrates": "<h1>Rookie pick hit rates",
+    "#/recap": ">Scoreboard</h2>", "#/lineup": "<h1>Lineup", "#/secondhalf": "<h1>Second half", "#/roster": "<h1>Roster room", "#/hitrates": "<h1>Rookie pick hit rates",
     "#/calendar": "<h1>Calendar", "#/plan": "<h1>Trade plan", "#/track": "<h1>Track record", "#/offseason": "<h1>Offseason checklist",
     "#/draftday": "<h1>Draft day", "#/wrapped": "<h1>Season wrapped", "#/matchup": "<h1>Matchup", "#/draftday/replay": "Before pick",
 }
@@ -41,6 +41,9 @@ ROUTES = {
 LATE = {"#/": ('class="todo-check',), "#/deadline": ("By position and age", "Vs. similar players"), "#/trade": ("How they trade",), "#/settings": (" OK</span>",), "#/future": ("Rank after",),
         "#/plan": ("after these trades", "Draft targets", "Which goal to aim for?", "Keep, sell and skip", 'class="plan-when'),
         "#/prices": ("Avg. result on KTC",), "#/buylow": ("Vs. similar players",)}
+# How the busiest pages are laid out: route -> markup that must be there.
+SHAPE = {"#/partners": ('class="pt-item on"', 'id="pt-detail"'), "#/history": ('class="tr-row', 'class="tg"', 'class="tg-foot'), "#/records": ('class="onpage"', "card rec-sec"),
+         "#/breakouts": ('class="fold-btn"', "card foldable folded", 'class="trunc-more"'), "#/pickups": ('class="trunc-more"',)}
 API = ["overview", "players", "picks", "suggestions", "drafts", "rankings", "waivers", "pickups", "breakouts",
        "backtest", "season", "draft-prep", "trade-review", "records", "trades", "feed", "status", "team/1",
        "deadline", "buylow", "future", "pick-timing", "league-prices", "phone",
@@ -313,6 +316,29 @@ def _dom(browser, url):
     return out.stdout
 
 
+def test_recap_trade_graphic(server):
+    """A recap week with a trade draws it as a graphic: both sides, what each got, and the split."""
+    with urllib.request.urlopen(f"{server}/api/overview", timeout=600) as r:
+        season = str(json.loads(r.read())["league"]["season"])
+    with urllib.request.urlopen(f"{server}/api/recap", timeout=600) as r:
+        weeks = json.loads(r.read())["weeks"]
+    with urllib.request.urlopen(f"{server}/api/trade-review", timeout=600) as r:
+        week = next((t["week"] for t in json.loads(r.read())["trades"] if str(t["season"]) == season and t["week"] in weeks and not t["undone"]), None)
+    if week is None:
+        pytest.skip("no trade in a completed week this season")
+    with urllib.request.urlopen(f"{server}/api/recap?week={week}", timeout=600) as r:
+        R = json.loads(r.read())
+    t = R["trades"][0]
+    assert len(t["sides"]) >= 2 and all("received" in s and "value" in s for s in t["sides"])
+    assert all(a.get("label") and a.get("orig") for s in t["sides"] for a in s["received"] if a["kind"] == "pick")
+    browser = _browser()
+    if not browser:
+        pytest.skip("no Edge/Chrome found")
+    dom = _dom(browser, f"{server}/#/recap/{week}")
+    assert 'class="tg"' in dom and 'class="tg-bar"' in dom and "tg-side" in dom, "the recap's trade graphic didn't render"
+    assert "data-js-error" not in dom
+
+
 @pytest.mark.parametrize("route", list(ROUTES) + ["player"])
 def test_page(server, route):
     browser = _browser()
@@ -332,6 +358,10 @@ def test_page(server, route):
         with urllib.request.urlopen(f"{server}/api/player/{route.split('/')[-1]}", timeout=300) as r:
             if json.loads(r.read()).get("draft"):
                 assert 'id="pl-draft"' in dom and 'id="dc-chart"' in dom, f"{route}: no draft capital card"
+    if route == "#/wrapped":
+        assert 'class="tg-grid"' in dom or "No trades this season" in dom, f"{route}: the season's trades aren't drawn"
+    for bit in SHAPE.get(route, ()):
+        assert bit in dom, f"{route}: the page's layout is missing '{bit}'"
     for late in LATE.get(route, ()):
         assert late in dom, f"{route}: a card that loads after the page didn't render (missing '{late}')"
     assert "data-js-error" not in dom, f"{route}: JavaScript error"
@@ -344,3 +374,54 @@ def test_page(server, route):
         assert 'class="modes"' in dom, f"{route}: the tab's views (pill bar) are missing"
     if route.startswith(("#/team/", "#/drafts/", "#/waivers/", "#/player/")):
         assert 'class="crumbs"' in dom or 'class="mgr-head"' in dom, f"{route}: no breadcrumbs"
+
+
+def test_share_snapshot(tmp_path):
+    """The shared snapshot (python -m app.share) builds from the data, and its pages render with no
+    server, from a subfolder: no JavaScript errors or missing files, no private data, the home
+    address opens the weekly recap, and a page it leaves out says so."""
+    browser = _browser()
+    if not browser:
+        pytest.skip("no Edge or Chrome found")
+    site = tmp_path / "site"
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    out = subprocess.run([sys.executable, "-m", "app.share", "--out", str(site), "--no-photos"], cwd=ROOT, env=env,
+                         capture_output=True, text=True, encoding="utf-8", timeout=1200)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    ov = json.loads((site / "data" / "overview.json").read_text(encoding="utf-8"))
+    assert ov["me"] is None and not any(t["is_me"] for t in ov["teams"]) and ov["config"]["username"] == ""
+    assert not (site / "data" / "plan.saved.json").exists() and not (site / "data" / "offers.json").exists()
+    boot = json.loads((site / "index.html").read_text(encoding="utf-8").split("window.STATIC_SITE = ")[1].split(";</script>")[0])
+    assert "#/recap" in boot["pages"] and "#/partners" not in boot["pages"] and boot["players"]
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    log = open(tmp_path / "http.log", "w")
+    srv = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1", "--directory", str(tmp_path)],
+                           stdout=log, stderr=subprocess.STDOUT)
+    base = f"http://127.0.0.1:{port}/site/"
+    try:
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base, timeout=2).read()
+                break
+            except Exception:
+                time.sleep(0.2)
+        pages = {"#/": ("#/recap", ">Scoreboard</h2>"), "#/rankings": ("#/rankings", "Franchise rankings"),
+                 "#/team/1/trading": ("#/team/1/trading", "Manager profile"), "#/wrapped": ("#/wrapped", "<h1>Season wrapped"),
+                 "#/history": ("#/history", 'class="tr-row'), "#/players": ("#/players", "Rostered players"),
+                 f"#/player/{boot['players'][0]}": (f"#/player/{boot['players'][0]}", 'class="pl-id"'),
+                 "#/partners": ("#/partners", "Not in this snapshot")}
+        for route, (page, marker) in pages.items():
+            dom = _dom(browser, base + route)
+            assert f'data-page="{page}"' in dom, f"{route}: didn't land on {page}"
+            assert marker in dom, f"{route}: page didn't render (missing '{marker}')"
+            assert "data-js-error" not in dom and "load-error" not in dom, f"{route}: error"
+            assert "isn't in the shared snapshot" not in dom, f"{route}: a card's data is missing from the snapshot"
+            assert 'class="static-site"' in dom, f"{route}: not in snapshot mode"
+    finally:
+        srv.terminate()
+        srv.wait(10)
+        log.close()
+    missing = [line for line in (tmp_path / "http.log").read_text().splitlines() if '" 404 ' in line]
+    assert not missing, f"files missing from the snapshot: {missing[:5]}"

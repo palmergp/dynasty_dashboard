@@ -192,7 +192,7 @@ def analyze(lg, season: int) -> dict | None:
         lead = t["total"]["leader"]
         trade_rows.append({"id": t["id"], "date": t["date"], "week": t["week"], "winner": lead, "gap": t["total"]["gap"], "pct": t["total"]["pct"],
                            "sides": [{"manager": s["manager"], "user_id": s.get("user_id"), "received": s["received"], "faab": s["faab"],
-                                      "points": s["points"], "result": s.get("result")}
+                                      "points": s["points"], "result": s.get("result"), "ret": s.get("ret")}
                                      for s in sorted(t["sides"], key=lambda s: s["manager"] != lead)]})
     trade_rows.sort(key=lambda t: t["date"])
     n_trades = Counter(s["manager"] for t in trade_rows for s in t["sides"])
