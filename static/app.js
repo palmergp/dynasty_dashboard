@@ -31,7 +31,8 @@ async function staticApi(path, opts) {
   let res;
   try { res = await fetch(`data/${staticKey(path)}.json`); }
   catch { throw new Error("Couldn't load this part of the snapshot. Check your connection and try again."); }
-  if (!res.ok) throw new Error("This part isn't in the shared snapshot.");
+  // Some hosts answer a missing file with the home page instead of a 404.
+  if (!res.ok || !(res.headers.get("content-type") || "").includes("json")) throw new Error("This part isn't in the shared snapshot.");
   return res.json();
 }
 

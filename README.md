@@ -178,6 +178,7 @@ Nothing in it updates; the header says **Snapshot ·** and the date it was built
 
 **Publishing.** All of these are free, and your friends don't need an account:
 - **Cloudflare Pages:** in the Cloudflare dashboard, go to *Workers & Pages › Create › Pages › Upload assets*, name the project and drop in the `site` folder. You get `https://<name>.pages.dev`. To update it, open the project and create a new deployment with the new folder.
+  - **From the command line** (needs [Node.js](https://nodejs.org)): create the project once with `npx wrangler pages project create <name> --production-branch main --force`. After that, `.\share.ps1 -Deploy <name>` rebuilds and uploads it in one step. The first time, Wrangler opens a browser for you to log in to Cloudflare. The `--force` keeps it on Pages; without it, newer Wrangler versions put the site on Workers, whose `workers.dev` address includes your account's subdomain.
 - **Netlify:** drag the `site` folder onto Netlify Drop (app.netlify.com/drop), and sign in to keep the site.
 - **GitHub Pages:** put the folder's contents in a repository and turn on Pages. On a free account the repository must be public, so the data files are public there too.
 

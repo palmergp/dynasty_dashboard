@@ -128,6 +128,11 @@ def _copy_app(out: Path, site: dict):
     html = html.replace('<script src="charts.js">', boot + '<script src="charts.js">', 1)
     (out / "index.html").write_text(html, encoding="utf-8")
     (out / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+    # With a 404.html, Cloudflare Pages and Netlify answer a missing file with a 404 (without one,
+    # Pages serves index.html instead).
+    (out / "404.html").write_text('<!doctype html><meta charset="utf-8"><meta name="robots" content="noindex">'
+                                  f'<title>Not found</title><p>Not in this snapshot. <a href="./">Open {_esc(site["league"])}</a></p>\n',
+                                  encoding="utf-8")
     # Cloudflare Pages and Netlify read _headers: the snapshot's data never changes under a
     # build, but a new build should show up on the next visit.
     (out / "_headers").write_text("/*\n  X-Robots-Tag: noindex\n  Cache-Control: public, max-age=300\n/img/*\n  Cache-Control: public, max-age=604800\n",
